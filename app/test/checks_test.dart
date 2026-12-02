@@ -23,7 +23,10 @@ Rgb scene(String kind) {
       if (kind == 'real') {
         l2 = inPlate ? base * 1.25 + 1.4 : base * (1 + 0.25 * lit);
       } else if (kind == 'screen') {
-        l2 = base + 0.015 * lit;
+        l2 = base + 0.015 * lit; // an edge-to-edge screen: emissive, the flash lights nothing measurable
+      } else if (kind == 'screen_in_room') {
+        // the screen is the middle band of the frame; the room around it IS lit by the torch
+        l2 = (y >= 40 && y < 200 && x >= 60 && x < 340) ? base + 0.015 * lit : base * (1 + 0.5 * lit);
       } else {
         l2 = base * (1 + 0.25 * lit);
       }
@@ -51,13 +54,17 @@ void main() {
   test('flash gain separates real HSRP, screen and print', () {
     final off = offFrame();
     expect(retroreflection(off, scene('real'), plate, align: false).verdict, 'retroreflective');
-    expect(retroreflection(off, scene('screen'), plate, align: false).verdict, 'not_retroreflective');
+    expect(retroreflection(off, scene('screen_in_room'), plate, align: false).verdict, 'not_retroreflective');
     expect(retroreflection(off, scene('print'), plate, align: false).verdict, 'not_retroreflective');
+    // an edge-to-edge screen: the flash lit nothing, so there is nothing to conclude (it used to be a failed retroreflection)
+    final tight = retroreflection(off, scene('screen'), plate, align: false);
+    expect(tight.verdict, 'inconclusive');
+    expect(tight.reasons.join(), contains('too weak'));
   });
 
   test('inconclusive (never a fraud signal) for non-HSRP, no flash, or no headroom', () {
     final off = offFrame();
-    expect(retroreflection(off, scene('screen'), plate, hsrpExpected: false).verdict, 'inconclusive');
+    expect(retroreflection(off, scene('screen_in_room'), plate, hsrpExpected: false).verdict, 'inconclusive');
     expect(retroreflection(off, off, plate, align: false).verdict, 'inconclusive');
     final bright = Rgb(w, h, Uint8List.fromList(List.filled(w * h * 3, 170)));
     final brighter = Rgb(w, h, Uint8List.fromList(List.filled(w * h * 3, 200)));

@@ -1,4 +1,5 @@
 
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -37,9 +38,28 @@ class _ResultPageState extends State<ResultPage> {
   /// The vehicle type in force: the person's choice, else what the reader worked out (null = not a plate / old scan).
   String? get categoryKey => categoryOverride ?? r.plate?.category?.key;
 
+  bool _autoSaved = false;
+
+  /// DEBUG BUILDS ONLY: with a capture tag set (Settings), every scan is saved to History at once, tagged, so a test campaign needs no taps.
+  Future<void> _autoSaveTagged() async {
+    if (!kDebugMode || widget.entry != null || _autoSaved) return;
+    final services = AppScope.of(context);
+    final tag = services.settings.captureTag;
+    if (tag == null) return;
+    _autoSaved = true;
+    try {
+      await services.history.add(r, [for (var i = 0; i < r.photos.length; i++) widget.photos[i] ?? Uint8List(0)].where((b) => b.isNotEmpty).toList(),
+          tag: tag, note: services.settings.captureNote);
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Saved as "$tag" for the test campaign')));
+    } catch (_) {
+      _autoSaved = false;
+    }
+  }
+
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => _autoSaveTagged());
     plate = widget.entry?.confirmedPlate ?? (r.plate?.isAccepted == true ? r.plate!.value : null);
     vin = widget.entry?.confirmedVin ?? (r.vin?.isAccepted == true ? r.vin!.value : null);
     categoryOverride = widget.entry?.confirmedCategory;
@@ -74,7 +94,7 @@ class _ResultPageState extends State<ResultPage> {
     }
     if (widget.entry == null) {
       final services = AppScope.of(context);
-      if (services.settings.saveHistory) {
+      if (services.settings.saveHistory && !_autoSaved) {
         setState(() => saving = true);
         try {
           await services.history.add(r, [for (var i = 0; i < r.photos.length; i++) widget.photos[i] ?? Uint8List(0)].where((b) => b.isNotEmpty).toList(),
@@ -234,10 +254,11 @@ class _ResultPageState extends State<ResultPage> {
 String _photoLabel(PhotoInfo p) => switch (p.name.replaceAll('.jpg', '')) {
       'front' => 'Front',
       'front_flash' => 'Front + torch',
+      'front_off2' => 'Front (torch off)',
       'left' => 'Left',
       'right' => 'Right',
       'vin' => 'VIN',
-      _ => switch (p.role) { 'plate' => 'Plate', 'plate_flash' => 'Torch', 'angle' => 'Side', 'vin' => 'VIN', _ => 'Photo' },
+      _ => switch (p.role) { 'plate' => 'Plate', 'plate_flash' => 'Torch', 'plate_off2' => 'Torch off', 'angle' => 'Side', 'vin' => 'VIN', _ => 'Photo' },
     };
 
 // =================================================================================== cards
@@ -257,8 +278,16 @@ class _Summary extends StatelessWidget {
       sub = 'No plate or VIN was found. Retake the photos in better light, closer, and square-on.';
     } else if (r.auth.isSpoofSuspected) {
       key = 'suspected_spoof';
-      title = 'Do not trust this capture';
-      sub = 'The photos look like a picture of a screen or a print. Review the details below.';
+      title = 'Screen or print detected - do not trust this capture';
+      sub = r.auth.deviceReasons.isNotEmpty
+          ? 'The photos show ${r.auth.deviceReasons.first.split(': ').last}. Photograph the vehicle itself.'
+          : (r.auth.glassScore >= 1.0
+              ? 'The torch reflected off a flat glossy surface in front of the scene, the way it does on a screen or a laminated print. Photograph the vehicle itself.'
+              : 'The photos look like a picture of a screen or a print. Review the details below.');
+    } else if (r.auth.isSuspect) {
+      key = 'review';
+      title = 'Possible screen or print - retake the photos';
+      sub = r.auth.guidance.isNotEmpty ? r.auth.guidance.last : 'Some checks raised a doubt. Retake the photos with the real vehicle in view.';
     } else if (pending > 0) {
       key = 'review';
       title = '$pending reading${pending == 1 ? '' : 's'} need${pending == 1 ? 's' : ''} your check';
@@ -461,9 +490,9 @@ class _AuthCard extends StatelessWidget {
               Icon(Icons.chevron_right, color: cs.onSurfaceVariant),
             ]),
             const SizedBox(height: 10),
-            Wrap(spacing: 8, runSpacing: 8, children: [StatusChip(a.liveness), StatusChip(a.status)]),
+            Wrap(spacing: 8, runSpacing: 8, children: [StatusChip(a.verdict)]),
             const SizedBox(height: 8),
-            Text('Tap to see what was checked and what was not.', style: TextStyle(color: cs.onSurfaceVariant, fontSize: 13)),
+            Text(a.guidance.isNotEmpty && a.verdict != 'live' ? a.guidance.first : 'Tap to see what was checked and what was not.', style: TextStyle(color: cs.onSurfaceVariant, fontSize: 13)),
           ]),
         ),
       ),

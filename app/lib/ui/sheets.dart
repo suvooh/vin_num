@@ -196,18 +196,23 @@ class _AuthSheet extends StatelessWidget {
     return ListView(controller: scroll, padding: const EdgeInsets.fromLTRB(20, 0, 20, 28), children: [
       Text('Is this a real car?', style: Theme.of(context).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w700)),
       const SizedBox(height: 10),
-      Wrap(spacing: 8, runSpacing: 8, children: [StatusChip(a.liveness), StatusChip(a.status)]),
+      Wrap(spacing: 8, runSpacing: 8, children: [StatusChip(a.verdict)]),
       const SizedBox(height: 12),
       Text(
-        switch (a.liveness) {
-          'confirmed' => 'There is physical evidence that a real, three-dimensional vehicle was photographed.',
-          'suspected_spoof' => 'The photos look like a picture of a screen or a print, not a real vehicle. Treat this capture as untrusted.',
-          _ => 'Nothing looked wrong, but there is also no positive evidence that a real car was photographed. A good replay of a photo with no flash picture raises no flag at all.',
+        switch (a.verdict) {
+          'live' => 'There is physical evidence that a real, three-dimensional vehicle was photographed (the plate lit up under the torch the way reflective sheeting does) and nothing suggests a screen or print.',
+          'likely_live' => 'No phone, laptop, TV or screen text was found and the screen / print detector found nothing unusual. That is good news but not proof: it could not be confirmed physically (the torch test needs shade or dusk and a reflective HSRP plate).',
+          'suspect' => 'Some checks raised a doubt that the photos show a real vehicle. Retake the photos, then compare the result with the vehicle in front of you.',
+          'spoof' => 'The photos look like a picture of a screen or a print, not a real vehicle. Treat this capture as untrusted.',
+          _ => 'Too few checks could run to say whether a real vehicle was photographed.',
         },
         style: TextStyle(color: cs.onSurfaceVariant, height: 1.4),
       ),
-      if (screenContext != null && screenContext!.score > 0 && screenContext!.reasons.isNotEmpty)
-        section('What the photo shows', BulletList(screenContext!.reasons, icon: Icons.desktop_windows_outlined, color: toneFor(context, 'suspected_spoof').fg, size: 14)),
+      if ((screenContext != null && screenContext!.score > 0 && screenContext!.reasons.isNotEmpty) || a.deviceReasons.isNotEmpty || a.glassScore >= 1.0)
+        section(
+            'What the photos show',
+            BulletList([...a.deviceReasons, if (screenContext != null && screenContext!.score > 0) ...screenContext!.reasons, if (a.glassScore >= 1.0) glassExplanation],
+                icon: Icons.desktop_windows_outlined, color: toneFor(context, 'suspected_spoof').fg, size: 14)),
       if (a.positive.isNotEmpty) section('Evidence for a live scene', BulletList([for (final p in a.positive) humanPositive(p)], icon: Icons.check_circle, color: toneFor(context, 'accept').fg, size: 14)),
       if (reasons.isNotEmpty) section('Concerns and notes', BulletList(reasons, icon: Icons.warning_amber_rounded, color: toneFor(context, 'review').fg, size: 14)),
       if (a.notRun.isNotEmpty)
@@ -225,12 +230,12 @@ class _AuthSheet extends StatelessWidget {
               ),
           ]),
         ),
-      if (tips.isNotEmpty) section('To get a stronger result', BulletList(tips, icon: Icons.tips_and_updates_outlined, color: Colors.amber.shade800, size: 14)),
+      if (a.guidance.isNotEmpty || tips.isNotEmpty) section('To get a stronger result', BulletList([...a.guidance, ...tips.where((t) => !a.guidance.contains(t))], icon: Icons.tips_and_updates_outlined, color: Colors.amber.shade800, size: 14)),
       const SizedBox(height: 18),
       Container(
         padding: const EdgeInsets.all(12),
         decoration: BoxDecoration(color: cs.surfaceContainerHighest, borderRadius: BorderRadius.circular(12)),
-        child: Text('These checks have been tested on simulated attacks only, not on real devices, and their thresholds are provisional. "No red flags" is never proof that a photo is genuine.',
+        child: Text('These checks have not yet been measured on a large set of real phone photos of real screens, and their thresholds are provisional. A clean result is never proof that a photo is genuine; a flag is a reason to look again, not a verdict on the person.',
             style: TextStyle(color: cs.onSurfaceVariant, fontSize: 12.5, height: 1.4)),
       ),
       const SizedBox(height: 14),

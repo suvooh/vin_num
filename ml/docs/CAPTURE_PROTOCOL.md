@@ -15,8 +15,11 @@ for the mobile SDK; the server-side counterparts are `vinplate.authenticity.{act
    measures how much brighter retroreflective sheeting gets, and a plate already near white has no
    headroom (the code returns `inconclusive: no headroom` rather than guess).
 4. **Lock** exposure time, ISO, white balance and focus for the whole burst.
-5. **Burst:** 3 frames flash/torch OFF, then 1-2 frames torch ON (<= 150 ms after), then 2 frames OFF.
-   Use torch mode (continuous) rather than strobe flash so exposure stays locked.
+5. **Burst (what the app does since 2026-11-25):** torch OFF, torch ON (~350 ms after switching it on), torch OFF again, exposure locked
+   across all three. The SECOND torch-off frame (`plate_off2`) is not read: it measures the noise of the pipeline with no flash at all
+   (hand shake, tone mapping, flicker, global exposure drift), and the flash test then requires the torch to beat 4x that noise
+   (`active.gain_noise`). Use torch mode (continuous) rather than strobe flash so exposure stays locked. Capture at 1080p (`veryHigh`):
+   at 720p the pixel lattice of a screen is gone before any model sees it.
    Camera moves slightly during the burst (ask the user to sway a few cm): gives parallax for
    `planarity` and different glare positions for multi-frame fusion.
 6. **IMU:** accelerometer + gyroscope at >= 100 Hz across the burst, to tell translation from
@@ -34,8 +37,17 @@ for the mobile SDK; the server-side counterparts are `vinplate.authenticity.{act
 What the flash test can and cannot say (do not over-read it):
 * Applies only to **retroreflective (HSRP)** plates. Old painted plates are non-retroreflective for
   innocent reasons, so for them the check is `inconclusive` (the SDK must pass `hsrp_expected`).
+* A retroreflective plate returns the torch ~100-1000x better than a diffuse surface, but only RELATIVE to the ambient light: in
+  shade or daylight the torch adds ~0-10% to everything and a REAL plate shows ~1.1x. The test therefore says `not_retroreflective`
+  only when the torch demonstrably lit the surroundings (>= 10% and >= 4x the measured noise) and the plate did not outshine them;
+  otherwise it is `inconclusive` with the reason and a retake hint. (Before 2026-11-25 this was a false "spoof" for real plates in daylight.)
 * Worthless in strong sunlight (plate saturated) or if the torch did not fire -> `inconclusive`.
 * An attacker with a *retroreflective print* could pass it. It raises the cost of attack; it is not proof.
+* **The torch reflecting off glass** (`active.flash_glass`, added 2026-11-25) is judged from the same torch pair and does NOT need headroom or a ratio:
+  a screen's glass adds the torch's light to everything behind it, so the plate loses contrast (black characters lifted as much as the white
+  background) and does not light up like sheeting, usually with a large saturated glare lobe. It fires even when the torch was too strong for the ratio
+  test (which stays `inconclusive`: "stand further back"). It is measured on the plate pixels the lobe does not cover, so give the plate room in the
+  frame; with the torch glare covering the whole plate nothing is measurable and the verdict stays `unverified`. Provisional: one real attack pair.
 
 ## 2. Runtime strategy: CPU + GPU + NPU without lock-in
 
@@ -91,6 +103,7 @@ Until the in-app camera exists the backend takes ordinary uploads, each labelled
 |---|---|---|
 | `plate` | the plate, normal exposure, flash OFF, plate at least ~1/3 of the frame width, camera square-on. The first one is the reference frame. | reading; passive checks (metadata, pixel forensics, learned screen/print detector) |
 | `plate_flash` | the **same pose**, torch/flash ON | retroreflection (flash) test; needs `hsrp=true` and a metered, non-saturated plate |
+| `plate_off2` | the same pose, torch OFF again (after the torch frame) | NOT read; measures the no-flash noise the flash test must beat; also scored by the recapture model |
 | `angle` | the same plate after stepping **20-40 cm sideways** (translation, not just turning the phone), once or twice | extra reading (glare moves between frames, so fused reads recover characters) and the parallax / planarity test |
 | `vin` | close-up of the VIN sticker or stamping, square-on; tilt the phone slightly to walk glare off the characters | VIN reading only (short legacy chassis numbers allowed) |
 | `auto` | anything else | looks for both a plate and a VIN; passive checks only |
@@ -101,9 +114,10 @@ unrelated scenes).
 
 The response carries `fields.plate` / `fields.vin` (each with `status`, `value`, `masked`, `alternatives`,
 `reasons`, capture guidance) and `authenticity` (`status`, `liveness`, `positive`, `reasons`, `not_run`).
-Read `liveness`, not just `status`: **`no_flags` is not liveness**. A well-made screen replay with no flash
-frame raises no flag at all and ends as `no_flags` + `not_established`; pass `require_liveness=true` to make that
-a review. `liveness=confirmed` needs a passed retroreflection test on an HSRP plate, or parallax **together with**
-a clean learned screen/print score (depth alone is not enough: a screen held in front of a real background also
-has depth). All thresholds behind these verdicts are provisional and have only been exercised on toy physics and
-simulated attacks - validate them with the data collection in section 3 before relying on them.
+Read `verdict` (live | likely_live | suspect | spoof | unverified), not just `status`: **`no_flags` is not liveness**. A well-made screen
+replay with no UI text, no visible device and no flash frame raises no flag; it ends as `likely_live`/`unverified`, never `live`. `live`
+(`liveness=confirmed`) needs a passed, UNIFORM retroreflection test on an HSRP plate and no attack evidence: depth between photos
+is not enough (a screen in front of a real background also has depth) and a clean learned score is never proof. A laptop / monitor / TV /
+phone in the photo (`devices.py`), browser text in the scene, a declared screenshot / print origin, agreeing recapture scores and a failed
+flash test add to the attack score (`docs/LIVENESS.md` has the table). All thresholds are provisional: validate them with the data
+collection in section 3 (`ml/eval/liveness_real_eval.py` measures APCER / BPCER on your captures) before relying on them.

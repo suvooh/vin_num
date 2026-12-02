@@ -33,8 +33,11 @@ Honest limits (carried into the output, not hidden):
   * the basis of every ``confirmed`` verdict is recorded (``evidence['liveness_basis']``);
   * every threshold used here lives in ``fusion.py`` / ``active.py`` and is PROVISIONAL.
 
-Recapture score is the MAX over frames: one re-photographed frame in the bundle is an attack by
-itself. Hard provenance flags and failed attestation in ANY frame reject the bundle.
+v2 (2026-11-25, see docs/LIVENESS.md): the decision also weighs SCREEN / DEVICE evidence (a laptop, monitor, TV or phone in a
+photo, ``Frame.device`` from ``devices.DeviceDetector``), counts the SECOND-highest recapture score (one outlier photo cannot flag a
+bundle), keeps the flash test silent when the torch lit nothing measurable (daylight), and ends in one of four user-facing
+verdicts: ``live | likely_live | suspect | spoof`` (``unverified`` when too little ran), with plain-language retake ``guidance``.
+``status`` / ``liveness`` keep their meaning. Hard provenance flags and failed attestation in ANY frame reject the bundle.
 """
 
 from __future__ import annotations
@@ -45,15 +48,15 @@ from dataclasses import dataclass, field
 import numpy as np
 from PIL import Image
 
-from vinplate.authenticity.active import PlanarityResult, RetroResult, planarity, retroreflection
+from vinplate.authenticity.active import DEFAULT_NOISE, PlanarityResult, RetroResult, planarity, retroreflection
 from vinplate.authenticity.assess import Authenticator
 from vinplate.authenticity.forensics import ForensicsReport, analyze_pixels
-from vinplate.authenticity.fusion import REVIEW_AT, AuthDecision, decide
+from vinplate.authenticity.fusion import DEVICE_SPOOF_AT, REVIEW_AT, SPOOF_AT, AuthDecision, decide
 from vinplate.authenticity.provenance import HARD, Finding, ProvenanceReport, analyze_provenance
 
 ROLES = ("primary", "flash_on", "angle", "other")
 MASK_ERODE = 0.10                    # shrink the plate ROI by this fraction per side for the flash mask
-SPOOF_VERDICTS = ("not_retroreflective", "specular_hotspot")
+LIVE_CONFIRM_AT = 2.0               # positive evidence needed for liveness == confirmed (only a passed flash test reaches it)
 SCREEN_SPOOF_AT = 1.0                # screen_context score from which the bundle is a suspected spoof by itself
 _ORDER = {"no_flags": 0, "review": 1, "reject": 2}
 # Hard provenance findings that say the file is not a clean capture but do NOT say "this is a
@@ -71,6 +74,8 @@ class Frame:
     payload: bytes | None = None                       # original file bytes (provenance / EXIF / C2PA)
     roi: tuple[int, int, int, int] | None = None       # plate region x0,y0,x1,y1 in THIS frame's pixels
     name: str = ""
+    device: dict | None = None                         # DeviceEvidence.as_dict() for this frame (None = run the authenticator's detector)
+    detect_devices: bool = True                        # False for the torch-pair helper frames (same scene as the front photo)
 
 
 @dataclass
@@ -84,9 +89,13 @@ class BundleDecision:
     pa_score: float = 0.0
     per_frame: list[dict] = field(default_factory=list)
     evidence: dict = field(default_factory=dict)
+    verdict: str = "unverified"                        # live | likely_live | suspect | spoof | unverified
+    guidance: list[str] = field(default_factory=list)  # plain-language things to change on the next attempt
+    live_score: float = 0.0                            # positive physical evidence collected (>= LIVE_CONFIRM_AT confirms liveness)
 
     def as_dict(self) -> dict:
-        return {"status": self.status, "liveness": self.liveness, "assurance": self.assurance,
+        return {"status": self.status, "liveness": self.liveness, "verdict": self.verdict, "guidance": list(self.guidance),
+                "live_score": self.live_score, "assurance": self.assurance,
                 "reasons": list(self.reasons), "not_run": list(self.not_run), "positive": list(self.positive),
                 "pa_score": self.pa_score, "per_frame": self.per_frame, "evidence": self.evidence}
 
@@ -213,11 +222,16 @@ def assess_bundle(
     require_assurance: str | None = None,
     readings: list[str | None] | None = None,
     screen_context: dict | None = None,
+    flash_noise: float | None = None,
+    forensics: bool = True,
 ) -> BundleDecision:
     """``frames``: the capture bundle. ``readings``: optional OCR reads of the plate (strings that may
     contain '?'), used only to check that the frames show the same text. ``attestation``: the
     SERVER-verified attestation result, exactly as for ``decide``. ``screen_context``: the scene reader's
-    ``SceneResult.screen_context`` (interface text visible in the photos), or None."""
+    ``SceneResult.screen_context`` (interface text visible in the photos), or None. ``flash_noise``: the measured 1-sigma
+    no-flash gain noise (``active.gain_noise`` on two flash-OFF frames); the flash must beat 4x of it (default 0.04). ``forensics``: run the classical pixel forensics (ELA / noise / JPEG grid / moire
+    statistics). The ON-DEVICE app has none of them (and re-saved real photos trip them), so a benchmark of the app's decision passes
+    ``forensics=False``."""
     if not frames:
         raise ValueError("assess_bundle needs at least one frame")
     for f in frames:
@@ -234,6 +248,7 @@ def assess_bundle(
     # ---- per-frame passive checks ------------------------------------------------------
     prov_reports, for_reports, per_frame = [], [], []
     recapture: dict[str, float] = {}
+    frame_devices: list[dict | None] = []
     for i, f in enumerate(frames):
         roi = _clip_roi(f.roi, f.rgb.shape)
         if roi is None and f.role == "flash_on":
@@ -245,9 +260,19 @@ def assess_bundle(
             prov_reports.append((names[i], prov))
             entry["provenance"] = {"hard": [x.code for x in prov.hard], "soft": [x.code for x in prov.soft],
                                    "sha256": prov.sha256, "dhash": prov.dhash}
-        for_rep = analyze_pixels(f.rgb, was_jpeg=bool(f.payload))
-        for_reports.append((names[i], for_rep))
-        entry["forensics"] = {"scores": {k: round(float(v), 3) for k, v in for_rep.scores.items()}, "flags": list(for_rep.flags)}
+        if forensics:
+            for_rep = analyze_pixels(f.rgb, was_jpeg=bool(f.payload))
+            for_reports.append((names[i], for_rep))
+            entry["forensics"] = {"scores": {k: round(float(v), 3) for k, v in for_rep.scores.items()}, "flags": list(for_rep.flags)}
+        else:
+            entry["forensics"] = {"scores": {}, "flags": []}
+        dev = f.device
+        if dev is None and f.detect_devices and getattr(auth, "devices", None) is not None:
+            try:
+                dev = auth.devices.evidence(f.rgb).as_dict()
+            except Exception as exc:   # noqa: BLE001 - a failed run is a check that did not run, never "no device seen"
+                notes.append(f"[{names[i]}] the screen detector failed: {exc}")
+        frame_devices.append(dev)
         score, note = auth.recapture_score(f.rgb, roi)
         if score is not None:
             recapture[names[i]] = score
@@ -260,10 +285,32 @@ def assess_bundle(
         not_run_why["recapture"] = getattr(auth, "pad_error", None) or "no recapture model loaded"
     model_scores = {}
     if recapture:
-        worst = max(recapture, key=recapture.get)
-        model_scores["recapture"] = recapture[worst]
-        if recapture[worst] >= 0.5:
-            notes.append(f"highest learned recapture score is in frame '{worst}' ({recapture[worst]:.2f})")
+        # the SECOND-highest score counts (with one scored frame, that frame's): one outlier photo may not flag a bundle
+        order = sorted(recapture, key=recapture.get, reverse=True)
+        counted = recapture[order[1]] if len(order) > 1 else recapture[order[0]]
+        model_scores["recapture"] = counted
+        if recapture[order[0]] >= 0.5:
+            tail = f"; the second highest, which is what counts, is {recapture[order[1]]:.2f}" if len(order) > 1 else ""
+            notes.append(f"highest learned recapture score is in frame '{order[0]}' ({recapture[order[0]]:.2f}){tail}")
+
+    # ---- screen / device evidence: a laptop, monitor, TV or phone in the photo ---------------------
+    device_score, device_frames, device_ran, device_reasons = 0.0, 0, 0, []
+    for i, dev in enumerate(frame_devices):
+        if dev is None:
+            continue
+        device_ran += 1
+        per_frame[i]["device"] = dev
+        sc = float(dev.get("score") or 0.0)
+        if sc <= 0:
+            continue
+        device_frames += 1
+        device_score = max(device_score, sc)
+        device_reasons += [f"[{names[i]}] {r}" for r in dev.get("reasons", [])]
+    if device_frames >= 2:
+        device_score = min(3.0, device_score + 0.3)           # seen in more than one photo
+    device_ctx = {"score": device_score, "reasons": device_reasons} if device_ran else None
+    if not device_ran:
+        not_run_why["device"] = getattr(auth, "devices_error", None) or "the screen detector was not loaded"
 
     # ---- flash: retroreflection ----------------------------------------------------------
     active: dict = {}
@@ -278,7 +325,8 @@ def assess_bundle(
         elif on is None:
             not_run_why["retroreflection"] = "flash-on frame has a different aspect ratio than the primary frame"
         else:
-            retro = retroreflection(primary.rgb, on, _plate_mask(primary.rgb.shape, p_roi), hsrp_expected=hsrp_expected)
+            retro = retroreflection(primary.rgb, on, _plate_mask(primary.rgb.shape, p_roi), hsrp_expected=hsrp_expected,
+                                    noise=DEFAULT_NOISE if flash_noise is None else flash_noise)
             active["retroreflection"] = retro
             if retro.verdict == "inconclusive":
                 not_run_why["retroreflection"] = "; ".join(retro.reasons) or "inconclusive"
@@ -326,8 +374,9 @@ def assess_bundle(
     # ---- fuse -------------------------------------------------------------------------------
     prov = _merge_provenance(prov_reports)
     forensics = _merge_forensics(for_reports)
-    d: AuthDecision = decide(prov, forensics, attestation, model_scores, require_assurance, active, screen_context)
+    d: AuthDecision = decide(prov, forensics, attestation, model_scores, require_assurance, active, screen_context, device_ctx)
     status = d.status
+    base_status = d.status       # BEFORE the read-consistency and policy bumps: only attack evidence / provenance makes a capture `suspect`
     reasons = list(d.reasons) + notes
     fl_by_frame = {e["name"]: e["forensics"]["flags"] for e in per_frame if e["forensics"]["flags"]}
     if fl_by_frame:
@@ -339,17 +388,29 @@ def assess_bundle(
     # ---- liveness: positive physical evidence only ----------------------------------------------
     positive = list(d.positive)
     basis: list[str] = []
+    lv = 0.0
     retro_v = _verdict(active.get("retroreflection"))
     if retro_v == "retroreflective" and hsrp_expected:
         basis.append("retroreflection_passed")
+        lv += 2.0
     if non_planar:
         # supporting evidence ONLY: a screen held in front of a real background also shows depth
         positive.append("parallax_non_planar")
+        lv += 0.7
     ctx_score = float((screen_context or {}).get("score") or 0.0)
     medium_hard = [f for f in prov.hard if f.code not in _HARD_NOT_A_SPOOF_CLAIM]
-    if d.pa_score >= REVIEW_AT or retro_v in SPOOF_VERDICTS or ctx_score >= SCREEN_SPOOF_AT or medium_hard:
+    # `suspected_spoof` needs AGREEING evidence (pa >= SPOOF_AT), a prominent confident device, screen text in the scene, or a
+    # declared screen / print origin. A single weak cue (a mid recapture score, a flash glint) only raises the status to `review`.
+    spoof_label = d.pa_score >= SPOOF_AT or device_score >= DEVICE_SPOOF_AT or ctx_score >= SCREEN_SPOOF_AT or bool(medium_hard)
+    detectors_ran = (1 if device_ran else 0) + (1 if "recapture" in model_scores else 0) + 1     # the scene-text reader always runs
+    clean_sweep = (not spoof_label and d.pa_score < 0.5 and device_score == 0 and ctx_score == 0 and detectors_ran >= 3
+                   and model_scores.get("recapture", 0.0) < 0.3)
+    if clean_sweep:
+        positive.append("no_screen_signs")
+        lv += 0.5
+    if spoof_label:
         liveness = "suspected_spoof"
-    elif basis and status != "reject":
+    elif lv >= LIVE_CONFIRM_AT and basis and status != "reject":
         liveness = "confirmed"
     else:
         liveness = "not_established"
@@ -368,10 +429,40 @@ def assess_bundle(
                        "background also shows depth); only the flash retroreflection test can confirm it")
     if recapture and max(recapture.values()) < 0.5:
         reasons.append("the learned screen / print model scored this bundle clean, but a clean score is never used as proof of a live "
-                       "scene: it was trained on simulated attacks only and has scored a real monitor photo as genuine")
+                       "scene: it has only ever met simulated attacks and public recapture sets, and has scored a real monitor photo as genuine")
     if require_liveness and liveness != "confirmed":
         status = _bump(status, "review")
         reasons.append(f"liveness required but {liveness.replace('_', ' ')}")
+
+    # ---- the one-line verdict and the retake guidance ----------------------------------------------------
+    if base_status == "reject" or spoof_label:
+        verdict = "spoof"
+    elif base_status == "review":
+        verdict = "suspect"
+    elif liveness == "confirmed":
+        verdict = "live"
+    elif detectors_ran >= 3:
+        verdict = "likely_live"
+    else:
+        verdict = "unverified"
+    retro_obj = active.get("retroreflection")
+    retro_why = list(getattr(retro_obj, "reasons", []) or [])
+    glass_score = float(((getattr(retro_obj, "glass", None) or {}).get("score")) or 0.0)
+    guidance = []
+    if device_score > 0 or ctx_score > 0 or glass_score >= 1.0:
+        guidance.append("Photograph the vehicle itself - not a screen, phone, tablet or print.")
+    if retro_obj is not None and retro_v == "inconclusive" and any("too weak" in r for r in retro_why):
+        guidance.append("For the strongest check, take the front photo in shade or at dusk, or from about 1 m, so the torch can light the plate.")
+    if (retro_obj is not None and retro_v == "inconclusive" and glass_score < 1.0
+            and any(("headroom" in r or "too strong" in r) for r in retro_why)):
+        guidance.append("The torch was too strong for the exposure: stand a little further back for the front photo.")      # not when the glare IS the evidence
+    if "smaller than one native patch" in not_run_why.get("recapture", ""):
+        guidance.append("Move closer so the plate fills about a third of the frame.")
+    pl = active.get("planarity")
+    if angle_frames and "planarity" in not_run_why and pl is not None and pl.verdict == "inconclusive":
+        guidance.append("Between the photos, step a full 30 cm sideways (move your feet, do not just turn the phone) and keep the plate in frame.")
+    if verdict in ("spoof", "suspect"):
+        guidance.append("Retake all the photos outdoors or in good light, with the real vehicle in view.")
 
     evidence = dict(d.evidence)
     evidence.update({
@@ -383,8 +474,12 @@ def assess_bundle(
         "primary_frame": names[p_idx],
         "hsrp_expected": bool(hsrp_expected),
         "screen_context": screen_context,
+        "recapture_counted": None if "recapture" not in model_scores else round(float(model_scores["recapture"]), 3),
+        "device_score": round(float(device_score), 2),
+        "glass_score": round(glass_score, 2),
         "calibrated": False,
     })
+    not_run = list(d.not_run) + ([] if device_ran else ["device"])
     return BundleDecision(status=status, liveness=liveness, assurance=d.assurance, reasons=_dedupe(reasons),
-                          not_run=list(d.not_run), positive=_dedupe(positive), pa_score=d.pa_score,
-                          per_frame=per_frame, evidence=evidence)
+                          not_run=not_run, positive=_dedupe(positive), pa_score=d.pa_score,
+                          per_frame=per_frame, evidence=evidence, verdict=verdict, guidance=guidance, live_score=round(lv, 2))

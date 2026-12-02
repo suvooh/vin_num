@@ -13,10 +13,12 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:vinplate_tester/data/models.dart';
 import 'package:vinplate_tester/engine/types.dart';
+import 'package:vinplate_tester/offline/device_scorer.dart';
 import 'package:vinplate_tester/offline/engine_host.dart' show EnginePhoto;
 import 'package:vinplate_tester/offline/padnet.dart';
 import 'package:vinplate_tester/offline/photo_decode.dart';
 import 'package:vinplate_tester/offline/scan_pipeline.dart';
+import 'package:vinplate_tester/reader/devices.dart';
 import 'package:vinplate_tester/reader/grammar.dart' show parsePlate;
 import 'package:vinplate_tester/reader/plate_category.dart';
 
@@ -104,6 +106,20 @@ class FakePad implements PadScorer {
   @override
   void dispose() => disposed = true;
 }
+
+class FakeDevice implements DeviceScorer {
+  FakeDevice(this.fn);
+  final DeviceEvidence Function(RgbImage frame, int call) fn;
+  int calls = 0;
+
+  @override
+  DeviceEvidence score(RgbImage frame) => fn(frame, calls++);
+
+  @override
+  void dispose() {}
+}
+
+final laptopEvidence = deviceEvidence([const DeviceDetection('laptop', 0.82, (0.0, 0.0, 100.0, 100.0), 0.38)]);
 
 // ------------------------------------------------------------ synthetic frames (toy physics)
 int _noise(int x, int y, int seed) => (((x * 73856093) ^ (y * 19349663) ^ (seed * 83492791)) & 0xFF) % 17 - 8;
@@ -330,6 +346,33 @@ void main() {
       expect(ScanResult.fromJson(out).conflicts.single, contains('photo 3'));
     });
 
+    test('a 1920 px photo: the reader gets the usual 1600 px copy, the screen / print model gets the camera\'s own pixels', () {
+      final im = img.Image(width: 1920, height: 1080)..clear(img.ColorRgb8(120, 130, 140));
+      final d = decodePhoto(Uint8List.fromList(img.encodeJpg(im, quality: 90)));
+      expect((d.rgb.width, d.rgb.height), (1600, 900));
+      expect((d.full!.width, d.full!.height), (1920, 1080));
+      expect(d.pixels, same(d.full));
+      final small = decodePhoto(Uint8List.fromList(img.encodeJpg(img.Image(width: 900, height: 560)..clear(img.ColorRgb8(1, 2, 3)))));
+      expect(small.full, isNull); // nothing was shrunk: the reader's copy IS the full photo
+      expect(small.pixels, same(small.rgb));
+      // bigger than the full size: the old behaviour (one shrunk copy)
+      final big = decodePhoto(Uint8List.fromList(img.encodeJpg(img.Image(width: 2400, height: 1200)..clear(img.ColorRgb8(1, 2, 3)))));
+      expect(big.rgb.width, 1600);
+      expect(big.full, isNull);
+    });
+
+    test('the screen / print model is shown the full-size frame, with the plate box scaled to it', () {
+      RgbImage bigger(RgbImage r) => RgbImage(r.width * 2, r.height * 2, Uint8List(r.width * r.height * 4 * 3));
+      final pad = FakePad(0.05);
+      ScanPipeline(reader: FakeReader(), pad: pad, decode: (b) {
+        final d = fakeDecode(b);
+        return DecodedPhoto(d.rgb, full: bigger(d.rgb));
+      }).run([photo('plate', 1, 1)], hsrp: false, requireLiveness: false);
+      final (w, h, box) = pad.seen.single;
+      expect((w, h), (640, 480)); // 2x the 320 x 240 reader frame
+      expect(box, (200, 180, 440, 300)); // the reader's (100, 90, 220, 150) x 2
+    });
+
     test('a real JPEG goes through the real decoder inside the pipeline', () {
       final bytes = File('test/fixtures/plate.jpg').readAsBytesSync();
       final out = ScanPipeline(reader: FakeReader()).run([EnginePhoto('plate', 'plate.jpg', bytes)], hsrp: false, requireLiveness: false);
@@ -355,10 +398,39 @@ void main() {
       expect(pad.seen.map((s) => s.$3), everyElement(roi));
     });
 
-    test('a replayed screen (flash does not change the plate) is a suspected spoof, not a pass', () {
+    test('a replayed screen (flash does not change the plate) is flagged for a retake, never a pass', () {
       final out = pipe(FakeReader(), pad: FakePad(0.05)).run(bundle(flashKind: 3), hsrp: true, requireLiveness: false);
-      expect(auth(out)['liveness'], 'suspected_spoof');
+      expect(auth(out)['liveness'], isNot('confirmed'));
+      expect(auth(out)['status'], 'review'); // the torch lit the surroundings, the plate did not glow: +1.5, a doubt - not a spoof label on its own
+      expect(auth(out)['verdict'], 'suspect');
       expect(auth(out)['positive'], isNot(contains('retroreflection_passed')));
+    });
+
+    test('a prominent laptop in ONE photo is a spoof label - and the flash helper frames are never sent to the detector', () {
+      final dev = FakeDevice((frame, call) => call == 0 ? laptopEvidence : DeviceEvidence.none);
+      final out = ScanPipeline(reader: FakeReader(), pad: FakePad(0.05), device: dev, decode: fakeDecode).run(bundle(), hsrp: true, requireLiveness: false);
+      final a = auth(out);
+      expect(a['verdict'], 'spoof');
+      expect(a['liveness'], 'suspected_spoof');
+      expect(a['not_run'], isNot(contains('device')));
+      expect(dev.calls, 2); // plate + angle; the torch frame shows the same scene as the plate photo
+      expect(((a['per_frame'] as List).first as Map)['device'], isNotNull);
+      expect((out['timings_ms'] as Map).containsKey('devices'), isTrue);
+    });
+
+    test('a screen detector that throws is a check that did not run - never "no device seen"', () {
+      final dev = FakeDevice((f, c) => throw StateError('boom'));
+      final out = ScanPipeline(reader: FakeReader(), pad: FakePad(0.05), device: dev, decode: fakeDecode).run(bundle(), hsrp: true, requireLiveness: false);
+      final a = auth(out);
+      expect(a['not_run'], contains('device'));
+      expect(notRunWhy(out)['device'], contains('boom'));
+      expect(a['verdict'], isNot('likely_live'));
+    });
+
+    test('no screen detector loaded: reported as not run, with the reason', () {
+      final out = ScanPipeline(reader: FakeReader(), pad: FakePad(0.05), decode: fakeDecode, deviceUnavailableReason: 'not bundled').run(bundle(), hsrp: true, requireLiveness: false);
+      expect(auth(out)['not_run'], contains('device'));
+      expect(notRunWhy(out)['device'], 'not bundled');
     });
 
     test('hsrp=false: the flash test does not apply and liveness is not confirmed by it', () {

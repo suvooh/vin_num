@@ -26,8 +26,9 @@ gallery or file upload anywhere**, by design (a saved or edited image is a fraud
 ## The flow
 
 1. **Home** - the offline reader's state (models load in the background), three scan actions, recent scans.
-2. **Capture** - live camera only. A plate scan is always three photos: *Front* (a flash-off frame, then the torch
-   is turned on for you and a second frame is taken from the same spot), *Left* and *Right* (step to each side).
+2. **Capture** - live camera only, 1080p. A plate scan is always three photos: *Front* (a flash-off frame, then the torch
+   is turned on for you and a second frame is taken from the same spot, then the torch goes off again for a third that
+   measures the phone's own no-flash noise), *Left* and *Right* (step to each side).
    A VIN scan is one close photo. A review sheet comes before anything is read.
 3. **Analysing** - a cancellable progress dialog (indeterminate on purpose: the engine does not report progress).
 4. **Result** - plate and VIN as masked text: a character the photo could not support is a red **?**, or, when the plate /
@@ -35,7 +36,9 @@ gallery or file upload anywhere**, by design (a saved or edited image is a fraud
    The plate is drawn on a board in its own colours with a **vehicle type** chip (private, commercial, electric, rental,
    temporary, trade, diplomatic, military; "Probably ..." when unsure; tap to choose another). Anything not
    "read with confidence" must be confirmed by typing what is on the vehicle (never pre-filled with the
-   decoder's guess). *Is this a real car?* explains what was and was not checked. Settings > *Plate types guide*
+   decoder's guess). *Is this a real car?* explains what was and was not checked (a screen in the photo, the torch
+   test, and whether the torch reflected off glass in front of the scene - a screen or a laminated print - which is
+   visible even when the torch was too strong for the reflective-plate test). Settings > *Plate types guide*
    lists every type and its colours.
 5. **History** - finished scans (with photos and the vehicle type) stay on the phone if History is on; swipe to delete.
 

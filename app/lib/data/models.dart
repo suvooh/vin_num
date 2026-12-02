@@ -193,10 +193,26 @@ class Authenticity {
     this.positive = const [],
     this.paScore = 0,
     this.notRunReasons = const {},
+    this.verdict = 'unverified',
+    this.guidance = const [],
+    this.deviceReasons = const [],
+    this.glassScore = 0,
   });
 
   final String status; // no_flags | review | reject
   final String liveness; // confirmed | suspected_spoof | not_established
+
+  /// The one-line answer to "is this a real car?": live | likely_live | suspect | spoof | unverified
+  final String verdict;
+
+  /// Plain-language things to change on the next attempt (from the engine; may be empty)
+  final List<String> guidance;
+
+  /// What the screen detector saw ("a laptop is visible (82% sure, 38% of the frame)"), tagged with the photo
+  final List<String> deviceReasons;
+
+  /// How strongly the torch pair showed the torch reflecting off glass in front of the scene (0 = not at all; 2+ = a screen's glass or a laminated print)
+  final double glassScore;
   final String assurance;
   final List<String> reasons;
   final List<String> notRun;
@@ -204,15 +220,33 @@ class Authenticity {
   final double paScore;
   final Map<String, String> notRunReasons;
 
-  bool get isSpoofSuspected => liveness == 'suspected_spoof' || status == 'reject';
-  bool get isConfirmed => liveness == 'confirmed' && status != 'reject';
+  bool get isSpoofSuspected => verdict == 'spoof' || liveness == 'suspected_spoof' || status == 'reject';
+  bool get isConfirmed => verdict == 'live' || (liveness == 'confirmed' && status != 'reject' && verdict == 'unverified');
+  bool get isSuspect => verdict == 'suspect';
 
   factory Authenticity.fromJson(Map<String, dynamic> j) {
     final ev = (j['evidence'] as Map?)?.cast<String, dynamic>() ?? const {};
     final why = (ev['not_run_reasons'] as Map?)?.map((k, v) => MapEntry('$k', '$v')) ?? <String, String>{};
+    final status = j['status'] as String? ?? 'review', liveness = j['liveness'] as String? ?? 'not_established';
+    // results saved before the verdict existed: derive it from the old fields. A bare `review` has no known cause (it may be a
+    // read conflict or an editor tag), so it is NOT turned into "possible screen".
+    final verdict = j['verdict'] as String? ?? (status == 'reject' || liveness == 'suspected_spoof' ? 'spoof' : (liveness == 'confirmed' ? 'live' : 'unverified'));
+    final deviceReasons = <String>[];
+    for (final f in (j['per_frame'] as List? ?? const [])) {
+      final d = (f is Map ? f['device'] : null);
+      if (d is Map) {
+        for (final r in (d['reasons'] as List? ?? const [])) {
+          deviceReasons.add('${(f as Map)['name']}: $r');
+        }
+      }
+    }
     return Authenticity(
-      status: j['status'] as String? ?? 'review',
-      liveness: j['liveness'] as String? ?? 'not_established',
+      status: status,
+      liveness: liveness,
+      verdict: verdict,
+      guidance: [for (final g in (j['guidance'] as List? ?? const [])) '$g'],
+      deviceReasons: deviceReasons,
+      glassScore: (ev['glass_score'] as num?)?.toDouble() ?? 0,
       assurance: j['assurance'] as String? ?? 'none',
       reasons: [for (final r in (j['reasons'] as List? ?? const [])) '$r'],
       notRun: [for (final r in (j['not_run'] as List? ?? const [])) '$r'],

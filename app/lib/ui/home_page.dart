@@ -187,7 +187,9 @@ class _EngineBanner extends StatelessWidget {
           'accept',
           Icons.offline_bolt_outlined,
           'Offline reader ready',
-          status?.recaptureModel == true ? 'Runs entirely on this phone · screen / print detector on' : 'Runs entirely on this phone · screen / print detector off',
+          status?.recaptureModel == true && status?.deviceModel == true
+              ? 'Runs entirely on this phone · screen / print and phone / laptop detectors on'
+              : 'Runs entirely on this phone · screen / print detector ${status?.recaptureModel == true ? 'on' : 'off'}, phone / laptop detector ${status?.deviceModel == true ? 'on' : 'off'}',
         ),
       _Engine.failed => ('reject', Icons.error_outline, 'The reading engine could not start', status?.error ?? 'Close other apps and try again.'),
     };

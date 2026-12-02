@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 
 import '../app_services.dart';
@@ -34,7 +35,7 @@ class _SettingsSheetState extends State<_SettingsSheet> {
     final st = await AppScope.of(context).scanner.prepare();
     testOk = st.ready;
     testMessage = st.ready
-        ? 'Ready. ${st.detail ?? 'Reader loaded'}. Screen / print detector: ${st.recaptureModel ? 'on' : 'off'}.${st.loadMs != null ? ' Loaded in ${(st.loadMs! / 1000).toStringAsFixed(1)} s.' : ''}'
+        ? 'Ready. ${st.detail ?? 'Reader loaded'}. Screen / print detector: ${st.recaptureModel ? 'on' : 'off'}. Phone / laptop detector: ${st.deviceModel ? 'on' : 'off'}.${st.loadMs != null ? ' Loaded in ${(st.loadMs! / 1000).toStringAsFixed(1)} s.' : ''}'
         : (st.error ?? 'The engine did not start.');
     if (mounted) setState(() => testing = false);
   }
@@ -98,6 +99,34 @@ class _SettingsSheetState extends State<_SettingsSheet> {
             value: s.saveHistory,
             onChanged: (v) => s.update(saveHistory: v),
           ),
+          if (kDebugMode) ...[
+            const Divider(height: 24),
+            Text('Developer: test campaign (debug builds only)', style: Theme.of(context).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w700)),
+            const SizedBox(height: 6),
+            Text('Tag every scan as the truth about what the camera was pointed at; each scan is saved to History at once with its tag, '
+                'so the whole folder can be pulled and measured with ml/eval/liveness_real_eval.py. The tag also marks which presentations the test set contains.',
+                style: TextStyle(color: cs.onSurfaceVariant, fontSize: 12.5, height: 1.35)),
+            const SizedBox(height: 8),
+            SegmentedButton<String>(
+              key: const ValueKey('capture-tag'),
+              emptySelectionAllowed: true,
+              showSelectedIcon: false,
+              segments: const [
+                ButtonSegment(value: 'real', label: Text('Real car')),
+                ButtonSegment(value: 'screen', label: Text('Screen')),
+                ButtonSegment(value: 'print', label: Text('Print')),
+              ],
+              selected: {if (s.captureTag != null) s.captureTag!},
+              onSelectionChanged: (v) => s.setCaptureTag(v.isEmpty ? null : v.first, note: s.captureNote),
+            ),
+            const SizedBox(height: 8),
+            TextFormField(
+              key: const ValueKey('capture-note'),
+              initialValue: s.captureNote,
+              decoration: const InputDecoration(labelText: 'Note (display / phone / light ...)', isDense: true),
+              onChanged: (v) => s.setCaptureTag(s.captureTag, note: v),
+            ),
+          ],
           const Divider(height: 24),
           ListTile(
             contentPadding: EdgeInsets.zero,

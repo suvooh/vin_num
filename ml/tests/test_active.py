@@ -37,21 +37,45 @@ def scenes(kind, seed=0):
     if kind == "real_hsrp":       # diffuse paint brightens a little, retroreflective sheeting a lot
         on = off * (1 + 0.25 * lit)
         on[PLATE] = off[PLATE] * (1 + 0.25) + 1.4
-    elif kind == "screen":        # emissive: flash adds only a faint veiling glare on the glass
+    elif kind == "screen":        # emissive, edge-to-edge: flash adds only a faint veiling glare on the glass
         on = off + 0.015 * lit
+    elif kind == "screen_in_room":  # the screen is the middle band of the frame; the room around it IS lit by the torch
+        on = off + 0.015 * lit
+        room = np.ones((H, W), bool)
+        room[40:200, 60:340] = False
+        on[room] = off[room] * (1 + 0.5 * lit[room])
     elif kind == "print":         # diffuse everywhere: plate and surround scale together
         on = off * (1 + 0.25 * lit)
+    elif kind == "real_hsrp_daylight":  # the torch is negligible against the sun: everything +2%, the plate (retro) +12%
+        on = off * 1.02
+        on[PLATE] = off[PLATE] * 1.12
     else:
         raise ValueError(kind)
     return to_u8(off), to_u8(on)
 
 
-@pytest.mark.parametrize("kind,verdict", [("real_hsrp", "retroreflective"), ("screen", "not_retroreflective"),
-                                          ("print", "not_retroreflective")])
+@pytest.mark.parametrize("kind,verdict", [("real_hsrp", "retroreflective"), ("print", "not_retroreflective"),
+                                          ("screen_in_room", "not_retroreflective"),
+                                          # the flash lit NOTHING measurable: there is no evidence either way (it used to be a false spoof)
+                                          ("screen", "inconclusive"), ("real_hsrp_daylight", "inconclusive")])
 def test_flash_gain_separates_real_screen_print(kind, verdict):
     off, on = scenes(kind)
     r = retroreflection(off, on, PLATE)
     assert r.verdict == verdict, r
+
+
+def test_weak_flash_is_never_a_spoof_verdict_and_says_why():
+    off, on = scenes("real_hsrp_daylight")
+    r = retroreflection(off, on, PLATE)
+    assert r.verdict == "inconclusive" and any("too weak" in x for x in r.reasons), r
+    assert r.power is not None and r.power < 0.1
+
+
+def test_noise_floor_raises_the_bar():
+    """A flash that beats the default noise can still be inside a noisy pipeline's floor (hand shake, tone mapping)."""
+    off, on = scenes("print")                                 # +12..25% on everything: power ~0.2
+    assert retroreflection(off, on, PLATE, noise=0.04).verdict == "not_retroreflective"
+    assert retroreflection(off, on, PLATE, noise=0.08).verdict == "inconclusive"     # 4 x 0.08 = 0.32 > 0.2
 
 
 def test_robust_to_handshake_and_exposure_change():
@@ -59,7 +83,7 @@ def test_robust_to_handshake_and_exposure_change():
     shaken = np.roll(np.roll(on, 3, axis=0), -4, axis=1)
     dim = (shaken.astype(np.float32) * 0.85).astype(np.uint8)       # auto-exposure drift between frames
     assert retroreflection(off, dim, PLATE).verdict == "retroreflective"
-    off, on = scenes("screen", 4)
+    off, on = scenes("screen_in_room", 4)
     assert retroreflection(off, np.roll(on, 3, axis=1), PLATE).verdict == "not_retroreflective"
 
 
@@ -117,7 +141,7 @@ def test_planarity_is_inconclusive_without_baseline():
 def test_authenticator_runs_what_it_can_and_reports_the_rest():
     from vinplate.authenticity.assess import Authenticator, pick_patches
 
-    off, on = scenes("screen", 5)
+    off, on = scenes("screen_in_room", 5)
     big = np.asarray(Image.fromarray(off).resize((640, 384), Image.BILINEAR))
     p = pick_patches(big, (0, 0, 640, 384))
     assert p.shape == (4, 96, 96, 3)                          # native crops, never resized

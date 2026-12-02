@@ -9,9 +9,19 @@ import '../engine/types.dart';
 /// The longest side the reader works at. Larger photos are shrunk (area average) before anything else.
 const maxSide = 1600;
 
+/// The longest side kept, untouched, for the screen / print model: it needs the camera's OWN pixels (a screen's pixel lattice and moire
+/// do not survive resampling), so a 1080p capture is not shrunk to the reader's 1600 for it.
+const fullSide = 1920;
+
 class DecodedPhoto {
-  const DecodedPhoto(this.rgb, {this.takenAt});
+  const DecodedPhoto(this.rgb, {this.takenAt, this.full});
   final RgbImage rgb;
+
+  /// The same upright photo at up to [fullSide] px, when [rgb] was shrunk from it (null = [rgb] already is the full-size photo).
+  final RgbImage? full;
+
+  /// What the screen / print model should look at.
+  RgbImage get pixels => full ?? rgb;
 
   /// EXIF DateTimeOriginal as an ISO-8601 string, or null when the photo has none.
   final String? takenAt;
@@ -30,6 +40,11 @@ DecodedPhoto decodePhoto(Uint8List bytes, {int maxLongSide = maxSide}) {
   if (im == null) throw const FormatException('could not decode image');
   final takenAt = _takenAt(im);
   final longest = im.width > im.height ? im.width : im.height;
+  RgbImage? full;
+  if (longest > maxLongSide && longest <= fullSide) {
+    final upright = img.bakeOrientation(im);
+    full = RgbImage(upright.width, upright.height, upright.convert(numChannels: 3).getBytes(order: img.ChannelOrder.rgb));
+  }
   if (longest > maxLongSide) {
     // shrink BEFORE rotating: rotating a 12 MP image just to throw most of it away is the slow part
     final s = maxLongSide / longest;
@@ -40,7 +55,7 @@ DecodedPhoto decodePhoto(Uint8List bytes, {int maxLongSide = maxSide}) {
   }
   im = img.bakeOrientation(im);
   final rgb = im.convert(numChannels: 3).getBytes(order: img.ChannelOrder.rgb);
-  return DecodedPhoto(RgbImage(im.width, im.height, rgb), takenAt: takenAt);
+  return DecodedPhoto(RgbImage(im.width, im.height, rgb), takenAt: takenAt, full: full);
 }
 
 String? _takenAt(img.Image im) {

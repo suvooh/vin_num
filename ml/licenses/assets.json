@@ -109,6 +109,13 @@
       "basis": "R",
       "verdict": "review",
       "note": "RECALLED, not verified here: PaddleOCR code and released models are Apache-2.0. Already shipped by the Flutter app and (as RapidOCR) by the old backend, so this adds no new exposure - but it IS an Apache-2.0 component on the reading path: if policy.json excludes Apache-2.0 it must be replaced (retrain the line recogniser from ml/training on synthetic + own captures). Also confirm with legal that the training-data terms of the published weights allow commercial use."
+    },
+    {
+      "name": "YOLOX-tiny COCO weights (Megvii, official ONNX of release 0.1.1rc0; app/assets/models/devices_yolox.onnx) - 'is a laptop / monitor / TV / phone in the photo?'",
+      "license": "Apache-2.0",
+      "basis": "R",
+      "verdict": "review",
+      "note": "RECALLED, not verified here: the YOLOX repository and its released weights are Apache-2.0. The weights were trained on COCO, whose IMAGES carry mixed Flickr licences (see the COCO entry under datasets: deny for redistributing the images; weights trained on them are the usual grey area). Chosen over Ultralytics YOLO (AGPL-3.0). Measured here: ml/eval/devices_eval.py (Open Images device photos + car photos)."
     }
   ],
   "datasets": [
@@ -164,6 +171,41 @@
       "license": "owned (fonts OFL)",
       "basis": "V",
       "verdict": "allow"
+    },
+    {
+      "name": "UHDM (Yu et al. ECCV 2022; HF mirror leegwang/uhdm) - real 4K phone photos of screens + their clean source",
+      "license": "apache-2.0 (UPLOADER tag; upstream terms UNVERIFIED)",
+      "basis": "A",
+      "verdict": "review",
+      "note": "Used ONLY for development / evaluation of the recapture model (ml/scripts/fetch_pad_data.py, ml/training/pad2_data.py). MANIFEST.json marks it train_ok=False; build_pad_bank.py --only-cleared keeps it out of any bank that feeds SHIPPED weights until its licence is cleared."
+    },
+    {
+      "name": "Kainyyy/face-anti-spoof (face replay / live frames of many displays and cameras)",
+      "license": "no licence tag; upstream unknown",
+      "basis": "A",
+      "verdict": "review",
+      "note": "Held-out-display evaluation and low-level recapture cues only. train_ok=False. Contains faces (personal data): never redistribute."
+    },
+    {
+      "name": "secondlife-ai/anti-spoofing (live / screen / print photos)",
+      "license": "apache-2.0 (UPLOADER tag; scraped web images, upstream UNVERIFIED)",
+      "basis": "A",
+      "verdict": "review",
+      "note": "Development / evaluation only. train_ok=False. Contains faces (personal data): never redistribute."
+    },
+    {
+      "name": "Open Images V7 validation photos of laptops / monitors / TVs / phones (ml/scripts/fetch_openimages_devices.py)",
+      "license": "CC-BY-2.0 per image (ATTRIBUTION.csv kept)",
+      "basis": "V",
+      "verdict": "review",
+      "note": "Evaluation of the screen detector only."
+    },
+    {
+      "name": "Wikimedia Commons car / plate photos (ml/scripts/fetch_commons_cars.py)",
+      "license": "CC0 / PD / CC BY / CC BY-SA per image (ATTRIBUTION.csv kept)",
+      "basis": "V",
+      "verdict": "review",
+      "note": "Real-camera bona fide photos for recapture evaluation / training negatives. Share-alike applies to the IMAGES: do not redistribute them; weights trained on them are a legal question for counsel."
     }
   ],
   "fonts": [
