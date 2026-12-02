@@ -20,7 +20,10 @@ String humanReason(String raw) {
   if (r.contains('liveness required')) return 'You asked for liveness to be required, and it was not confirmed.';
   if (r.contains('presentation attack suspected')) return 'The photos look like a picture of a screen or a print.';
   if (r.contains('possible presentation attack')) return 'Some signs suggest the photo may be of a screen or a print.';
-  if (r.contains('did not retroreflect')) return "The plate did not light up under the flash the way reflective sheeting does.";
+  if (r.contains('did not retroreflect')) return "The torch lit the surroundings but the plate did not light up the way reflective sheeting does.";
+  if (r.contains('hot-spot')) return 'The torch left a bright glint on the plate. Real plates can do that too, so it is only a hint.';
+  if (r.contains('learned recapture score') || r.contains('learned screen')) return 'The screen / print detector thinks the photos may show a screen or a print.';
+  if (r.contains('screen detector failed') || r.contains('screen detector was not')) return 'The screen detector could not run on this photo.';
   if (r.contains('plate text differs')) return 'The plate reads differently in different photos.';
   if (r.contains('pixel forensics') || r.contains('pixel-forensics')) return 'Low-level image statistics look unusual. This is a weak signal.';
   if (r.contains('recapture model not run')) return 'The screen/print detector could not run on this photo.';
@@ -29,10 +32,17 @@ String humanReason(String raw) {
 
 List<String> humanReasons(Iterable<String> raw) => [for (final r in raw) humanReason(r)].where((s) => s.isNotEmpty).toSet().toList();
 
+/// What the torch pair showed when it caught a screen: the one cue the person can SEE in their own photo (a glare blob, a washed-out plate).
+/// Listed under "What the photos show" (the combined "presentation attack" sentence in the notes carries every cue and cannot say which).
+const glassExplanation =
+    'The torch reflected off a flat glossy surface in front of the scene and the plate lost contrast, which is what happens behind the glass of a screen. '
+    'A real plate keeps its contrast under a torch.';
+
 String humanCheck(String key) => switch (key) {
       'retroreflection' => 'Flash test (reflective plate)',
       'planarity' => 'Side-step test (depth)',
       'recapture' => 'Screen / print detector',
+      'device' => 'Phone / laptop / TV detector',
       'forensics' => 'Pixel forensics (not available on this phone)',
       'tamper' => 'Text-edit detector (not available)',
       'ai_generated' => 'AI-image detector (not available)',
@@ -42,6 +52,7 @@ String humanCheck(String key) => switch (key) {
 String humanPositive(String key) => switch (key) {
       'retroreflection_passed' => 'The plate brightened under the flash like reflective sheeting does.',
       'parallax_non_planar' => 'Photos from two positions show the scene has depth.',
+      'no_screen_signs' => 'No phone, laptop, TV or screen text was found, and the screen / print detector found nothing unusual.',
       _ => key.replaceAll('_', ' '),
     };
 

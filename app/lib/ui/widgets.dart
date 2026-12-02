@@ -55,6 +55,7 @@ class StatusChip extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (statusKey == 'not_established' && !kShowLivenessNotEstablished) return const SizedBox.shrink();
     final t = toneFor(context, statusKey);
     return Container(
       padding: EdgeInsets.symmetric(horizontal: dense ? 8 : 10, vertical: dense ? 3 : 5),

@@ -55,18 +55,36 @@ def pick_patches(rgb: np.ndarray, roi: tuple[int, int, int, int] | None = None, 
 
 
 class PadModel:
-    """ONNX recapture classifier; runs on the NPU/GPU when asked and available, else CPU."""
+    """ONNX recapture classifier; runs on the NPU/GPU when asked and available, else CPU.
 
-    def __init__(self, path: str | Path, provider: str = "cpu"):
+    ``multiscale``: the model was trained on the v2 patch scheme (native + 1/4-scale views, ``padpatches``); read from the ONNX metadata
+    ``pad_scheme`` (written by export/export_pad2.py) unless given. v1 models (simulator-trained) use the old top-textured patches."""
+
+    def __init__(self, path: str | Path, provider: str = "cpu", multiscale: bool | None = None):
         from vinplate.runtime import make_session
 
         self.sess = make_session(str(path), provider)
         self.provider = self.sess.get_providers()[0]
+        if multiscale is None:
+            multiscale = (self.sess.get_modelmeta().custom_metadata_map or {}).get("pad_scheme") == "multiscale-v2"
+        self.multiscale = bool(multiscale)
+
+    def logit(self, patches: np.ndarray) -> float:
+        x = patches.transpose(0, 3, 1, 2).astype(np.float32) / 255.0
+        return float(np.mean(self.sess.run(None, {"patches": x})[0]))
 
     def score(self, patches: np.ndarray) -> float:
-        x = patches.transpose(0, 3, 1, 2).astype(np.float32) / 255.0
-        logits = self.sess.run(None, {"patches": x})[0]
-        return float(1 / (1 + np.exp(-float(np.mean(logits)))))
+        return float(1 / (1 + np.exp(-self.logit(patches))))
+
+    def score_image(self, rgb: np.ndarray, roi=None) -> tuple[float | None, str | None]:
+        """v2: the mean of the native-group and quarter-group mean logits -> probability."""
+        from vinplate.authenticity import padpatches
+
+        gs = padpatches.groups(rgb, roi)
+        if not gs:
+            return None, "recapture model not run: photo smaller than one patch"
+        z = float(np.mean([self.logit(p) for _, p in gs]))
+        return float(1 / (1 + np.exp(-z))), None
 
 
 class Authenticator:
@@ -76,6 +94,8 @@ class Authenticator:
             pad_model = PadModel(pad_model, provider)
         self.pad = pad_model
         self.pad_error: str | None = None    # why no recapture model is loaded, when from_default could not
+        self.devices = None                  # a devices.DeviceDetector (laptop / monitor / TV / phone in the photo), when loaded
+        self.devices_error: str | None = None
 
     @classmethod
     def from_default(cls, provider: str = "cpu") -> "Authenticator":
@@ -89,26 +109,42 @@ class Authenticator:
         except FileNotFoundError as exc:
             auth = cls(None)
             auth.pad_error = f"recapture model not found: {exc}"
+            auth._load_devices()
             return auth
         try:
-            return cls(PadModel(path, provider))
+            auth = cls(PadModel(path, provider))
         except Exception as exc:   # noqa: BLE001 - unusable accelerator, or a corrupt file
+            auth = None
             if provider != "cpu":
                 try:
                     auth = cls(PadModel(path, "cpu"))
                     auth.pad_error = f"provider '{provider}' unavailable ({exc}); using CPU"
-                    return auth
                 except Exception as exc2:   # noqa: BLE001
                     exc = exc2
-            auth = cls(None)
-            auth.pad_error = f"recapture model could not be loaded: {exc}"
-            return auth
+            if auth is None:
+                auth = cls(None)
+                auth.pad_error = f"recapture model could not be loaded: {exc}"
+        auth._load_devices()
+        return auth
+
+    def _load_devices(self) -> None:
+        """The screen / device detector (devices_yolox.onnx). Missing or unloadable is never an error: the check is then
+        reported in ``not_run`` with the reason in ``devices_error``."""
+        from vinplate.authenticity.devices import DeviceDetector
+        from vinplate.runtime import find_model
+
+        try:
+            self.devices = DeviceDetector(find_model("devices_yolox.onnx"))
+        except Exception as exc:   # noqa: BLE001
+            self.devices_error = f"screen detector could not be loaded: {exc}"
 
     def recapture_score(self, rgb: np.ndarray, roi: tuple[int, int, int, int] | None = None):
         """(score in 0..1 or None, note or None) from native-resolution patches inside ``roi``.
         ``(None, None)`` when no model is loaded; a note when the region is too small to judge."""
         if self.pad is None:
             return None, None
+        if getattr(self.pad, "multiscale", False):
+            return self.pad.score_image(rgb, roi)
         note = None
         patches = pick_patches(rgb, roi)
         if patches is None and roi is not None:

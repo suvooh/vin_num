@@ -177,6 +177,40 @@ void main() {
       expect(c.onboarded, isFalse);
     });
 
+    test('test-campaign tag (debug builds): persisted in settings and written to the History entry for the evaluation harness', () async {
+      final f = File('${tmp.path}/s.json');
+      final a = AppSettings(file: f);
+      expect(a.captureTag, isNull);
+      await a.setCaptureTag('screen', note: 'MacBook OLED 100%');
+      final b = AppSettings(file: f);
+      await b.load();
+      expect((b.captureTag, b.captureNote), ('screen', 'MacBook OLED 100%'));
+      await b.setCaptureTag(null);
+      expect((AppSettings(file: f)..captureTag).captureTag, isNull);
+
+      final store = HistoryStore(root: Directory('${tmp.path}/h'));
+      final e = await store.add(ScanResult.fromJson(fixture()), [Uint8List.fromList([1])], tag: 'real', note: 'Swift, shade');
+      final j = (jsonDecode(File('${e.dir!.path}/entry.json').readAsStringSync()) as Map).cast<String, dynamic>();
+      expect((j['label'], j['note']), ('real', 'Swift, shade'));
+      final untagged = await store.add(ScanResult.fromJson(fixture()), [Uint8List.fromList([2])]);
+      expect((jsonDecode(File('${untagged.dir!.path}/entry.json').readAsStringSync()) as Map).containsKey('label'), isFalse);
+    });
+
+    test('a result saved before the verdict existed still loads: spoof / live / unverified are derived, a bare review is NOT called a screen', () {
+      Authenticity of(String status, String liveness) => Authenticity.fromJson({'status': status, 'liveness': liveness});
+      expect(of('reject', 'suspected_spoof').verdict, 'spoof');
+      expect(of('no_flags', 'confirmed').verdict, 'live');
+      expect(of('review', 'not_established').verdict, 'unverified');
+      expect(of('no_flags', 'not_established').verdict, 'unverified');
+      final a = Authenticity.fromJson({
+        'status': 'review', 'liveness': 'not_established', 'verdict': 'suspect', 'guidance': ['Retake the photos.'],
+        'per_frame': [{'name': '0:front.jpg', 'device': {'score': 1.5, 'reasons': ['a laptop is visible (82% sure, 38% of the frame)']}}, {'name': '1:left.jpg', 'device': null}],
+      });
+      expect((a.verdict, a.isSuspect, a.isSpoofSuspected), ('suspect', true, false));
+      expect(a.guidance, ['Retake the photos.']);
+      expect(a.deviceReasons, ['0:front.jpg: a laptop is visible (82% sure, 38% of the frame)']);
+    });
+
     test('history: add, list newest first, delete, clear, trim', () async {
       final store = HistoryStore(root: Directory('${tmp.path}/h'));
       final r = ScanResult.fromJson(fixture());

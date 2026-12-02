@@ -28,7 +28,8 @@ FlashTest retroFrom(Map<String, dynamic> j) => FlashTest(j['verdict'] as String,
     gainSurround: (j['gain_surround'] as num?)?.toDouble(),
     reasons: [for (final r in (j['reasons'] as List)) '$r'],
     gainSpread: (j['gain_spread'] as num?)?.toDouble(),
-    hotspot: (j['hotspot'] as bool?) ?? false);
+    hotspot: (j['hotspot'] as bool?) ?? false,
+    glass: j['glass'] == null ? null : GlassEvidence.fromJson((j['glass'] as Map).cast<String, dynamic>()));
 
 PlanarityResult planFrom(Map<String, dynamic> j) => PlanarityResult(j['verdict'] as String,
     residualPx: (j['residual_px'] as num?)?.toDouble(),
@@ -59,6 +60,7 @@ void main() {
     final cases = (loadGolden('liveness_cases')['cases'] as List).cast<Map<String, dynamic>>();
     test('there are cases to compare', () => expect(cases.length, greaterThanOrEqualTo(25)));
 
+    // v2 (2026-11-25): the Python reference (fusion.py / bundle.py) and the Dart decision share ONE policy again.
     for (final c in cases) {
       test(c['name'] as String, () {
         final frames = [
@@ -67,6 +69,7 @@ void main() {
               role: fr['role'] as String,
               name: fr['name'] as String,
               recapture: (fr['recapture'] as num?)?.toDouble(),
+              device: (fr['device'] as Map?)?.cast<String, dynamic>(),
               provenance: fr['provenance'] == null
                   ? null
                   : [for (final p in (fr['provenance'] as List).cast<Map<String, dynamic>>()) Finding(p['code'] as String, p['severity'] as String, p['detail'] as String)],
@@ -99,6 +102,11 @@ void main() {
         expect(why, (exp['not_run_reasons'] as Map).cast<String, dynamic>(), reason: 'not_run_reasons');
         expect(d.reasons.toSet(), {for (final x in exp['reasons'] as List) '$x'}, reason: 'reasons (wording is part of the contract)');
         expect(d.evidence['read_conflicts'], [for (final x in exp['read_conflicts'] as List) '$x']);
+        expect(d.verdict, exp['verdict'], reason: 'verdict');
+        expect(d.guidance, [for (final x in exp['guidance'] as List) '$x'], reason: 'guidance (wording is part of the contract)');
+        expect(d.liveScore, closeTo((exp['live_score'] as num).toDouble(), 1e-9), reason: 'live_score');
+        expect((d.evidence['device_score'] as num).toDouble(), closeTo((exp['device_score'] as num).toDouble(), 1e-9), reason: 'device_score');
+        expect(d.evidence['recapture_counted'], exp['recapture_counted'] == null ? isNull : closeTo((exp['recapture_counted'] as num).toDouble(), 1e-9), reason: 'recapture_counted');
       });
     }
   });
@@ -126,8 +134,84 @@ void main() {
           expect(r.gainSurround!, closeTo(exp['gain_surround'] as double, 0.2 * (exp['gain_surround'] as double)), reason: 'surround gain');
         }
         if (exp['verdict'] == 'inconclusive') expect(r.reasons, isNotEmpty, reason: 'an inconclusive flash test must say why');
+        // the torch reflecting off glass: measured whatever the ratio test said (same arithmetic; alignment differs: SAD blocks vs phase correlation)
+        final eg = (exp['glass'] as Map?)?.cast<String, dynamic>();
+        if (eg == null) {
+          expect(r.glass, isNull, reason: 'Python had nothing to measure');
+        } else {
+          final g = r.glass;
+          expect(g, isNotNull, reason: 'glass evidence missing');
+          expect(g!.score, (eg['score'] as num).toDouble(), reason: 'glass score (Dart: ${g.reasons}; Python: ${eg['reasons']})');
+          expect(g.lobe, eg['lobe'], reason: 'glass lobe');
+          expect(g.veil, eg['veil'], reason: 'glass veil');
+          expect(g.dead, eg['dead'], reason: 'glass dead plate');
+          expect(g.plateU == null, eg['plate_u'] == null, reason: 'plate_u measurable');
+          expect(g.contrastRatio == null, eg['contrast_ratio'] == null, reason: 'contrast measurable');
+          if (g.plateU != null) expect(g.plateU!, closeTo((eg['plate_u'] as num).toDouble(), 0.03), reason: 'plate_u');
+          if (g.contrastRatio != null) expect(g.contrastRatio!, closeTo((eg['contrast_ratio'] as num).toDouble(), 0.03), reason: 'contrast ratio');
+          expect(g.lobeArea, closeTo((eg['lobe_area'] as num).toDouble(), 0.02), reason: 'lobe area');
+          expect(g.lobeOutside, closeTo((eg['lobe_outside'] as num).toDouble(), 0.05), reason: 'lobe outside the plate');
+          expect(g.reasons.length, (eg['reasons'] as List).length, reason: 'the same cues are reported');
+        }
       });
     }
+
+    test('glass evidence: the screen scenes are flagged, the real-surface scenes are not (the whole point)', () {
+      final cases = (data['cases'] as Map).cast<String, dynamic>();
+      double score(String name) {
+        final c = (cases[name] as Map).cast<String, dynamic>();
+        final b = (c['box'] as List).cast<int>();
+        return judgeFlash(Rgb(w, h, gray(c['off'] as String, w, h).rgb), Rgb(w, h, gray(c['on'] as String, w, h).rgb), Box(b[0], b[1], b[2], b[3]), hsrpExpected: c['hsrp'] as bool)
+                .glass
+                ?.score ??
+            -1;
+      }
+
+      for (final n in ['g_glass_screen', 'g_glass_screen_veil_only', 'g_glass_screen_handshake']) {
+        expect(score(n), greaterThanOrEqualTo(2.0), reason: n);
+      }
+      expect(score('g_glass_screen_not_hsrp'), 1.5); // a painted plate: veil 1.0 + lobe 0.5 (nothing backs the veil up)
+      expect(score('g_glass_screen_strong_veil'), 1.5); // the plate background 'lit up' (by the veil) but the characters were lifted too: believed
+      expect(score('g_real_hsrp_hazy'), 0.5); // a real reflective plate behind a hazy lens: a mild contrast loss is only a hint
+      for (final n in ['g_real_hsrp', 'g_real_hsrp_moderate', 'g_real_hsrp_paint_lobe', 'g_worn_plate', 'g_matte_print', 'g_daylight', 'g_glass_screen_faint', 'real_hsrp', 'screen', 'print']) {
+        expect(score(n), 0.0, reason: n);
+      }
+    });
+
+    test('glass evidence does not depend on the photo resolution: a 1600 px frame is averaged down to ~320 px first', () {
+      final cases = (data['cases'] as Map).cast<String, dynamic>();
+      Rgb up(String b64, int k) {
+        final g = zlib.decode(base64Decode(b64));
+        final out = Uint8List(w * k * h * k * 3);
+        for (var y = 0; y < h * k; y++) {
+          for (var x = 0; x < w * k; x++) {
+            final v = g[(y ~/ k) * w + (x ~/ k)];
+            final o = (y * w * k + x) * 3;
+            out[o] = v;
+            out[o + 1] = v;
+            out[o + 2] = v;
+          }
+        }
+        return Rgb(w * k, h * k, out);
+      }
+
+      for (final n in ['g_glass_screen', 'g_real_hsrp_moderate', 'g_real_hsrp_paint_lobe', 'g_worn_plate']) {
+        final c = (cases[n] as Map).cast<String, dynamic>();
+        final b = (c['box'] as List).cast<int>();
+        final g = flashGlass(up(c['off'] as String, 4), up(c['on'] as String, 4), Box(b[0] * 4, b[1] * 4, b[2] * 4, b[3] * 4))!;
+        final e = (c['expect'] as Map)['glass'] as Map;
+        expect(g.score, (e['score'] as num).toDouble(), reason: n);
+        expect(g.veil, e['veil'], reason: n);
+        expect(g.dead, e['dead'], reason: n);
+      }
+    });
+
+    test('glass evidence needs a photo big enough for 12 x 12 analysis blocks, and a plate inside it', () {
+      final small = Rgb(80, 60, Uint8List(80 * 60 * 3));
+      expect(flashGlass(small, small, const Box(10, 10, 70, 50)), isNull);
+      final big = Rgb(200, 160, Uint8List.fromList(List.filled(200 * 160 * 3, 90)));
+      expect(flashGlass(big, big, const Box(500, 500, 600, 600)), isNull, reason: 'a plate box outside the photo');
+    });
 
     test('runFlashTest wraps it with the bundle rules: eroded plate box, ROI required, aspect-ratio check', () {
       final c = (data['cases'] as Map)['real_hsrp'] as Map;
@@ -165,12 +249,53 @@ void main() {
       expect(d.notRun, isNot(contains('retroreflection')));
     });
 
-    test('screen / print replay with a flash pair is a suspected spoof, never confirmed', () {
-      final d = assessLiveness(frames: [f('primary', 'front'), f('flash_on', 'flash')], retro: retroBad, hsrpExpected: true);
+    test('glass evidence flags a screen although the ratio test could not judge it, and does not send the person to "stand further back"', () {
+      const glass = GlassEvidence(lobe: true, veil: true, dead: true, score: 2.5, reasons: ["the torch lowered the plate's own contrast to 63% of what it was"]);
+      final d = assessLiveness(
+          frames: [f('primary', 'front'), f('flash_on', 'flash')],
+          retro: const FlashTest('inconclusive', reasons: ['flash too strong for the exposure to measure: no headroom'], glass: glass),
+          hsrpExpected: true);
+      expect(d.paScore, 2.5);
+      expect(d.verdict, 'spoof');
       expect(d.liveness, 'suspected_spoof');
-      expect(d.status, anyOf('review', 'reject'));
-      expect(d.paScore, greaterThanOrEqualTo(2.0));
+      expect(d.evidence['glass_score'], 2.5);
+      expect(d.guidance, contains('Photograph the vehicle itself - not a screen, phone, tablet or print.'));
+      expect(d.guidance.any((g) => g.contains('stand a little further back')), isFalse);
+      expect(d.reasons.any((r) => r.contains('reflected off glass')), isTrue);
+    });
+
+    test('glass evidence replaces the weaker ratio cue instead of adding to it, and a hint never lowers it', () {
+      const g2 = GlassEvidence(veil: true, dead: true, score: 2.0, reasons: ['x']);
+      const gHalf = GlassEvidence(lobe: true, dead: true, score: 0.5, reasons: ['y']);
+      FlashTest bad(GlassEvidence g) => FlashTest('not_retroreflective', ratio: 1.0, gainPlate: 1.1, gainSurround: 1.1, reasons: ['plate brightened 1.10x under flash'], glass: g);
+      final frames = [f('primary', 'front'), f('flash_on', 'flash')];
+      expect(assessLiveness(frames: frames, retro: bad(g2), hsrpExpected: true).paScore, 2.0);
+      expect(assessLiveness(frames: frames, retro: bad(gHalf), hsrpExpected: true).paScore, 1.5);
+      // a retroreflective pass survives a hint-sized glass cue (conflicting evidence is only a hint)
+      final ok = assessLiveness(
+          frames: frames,
+          retro: const FlashTest('retroreflective', ratio: 4.2, gainPlate: 5.0, gainSurround: 1.19, gainSpread: 1.3, glass: GlassEvidence(veil: true, dead: false, score: 0.5, reasons: ['z'])),
+          hsrpExpected: true);
+      expect(ok.paScore, 0.5);
+      expect(ok.positive, contains('retroreflection_passed'));
+      expect(ok.status, 'no_flags');
+    });
+
+    test('screen / print replay with a failed flash pair is flagged for review, never confirmed (real HSRP plates can fail it too)', () {
+      final d = assessLiveness(frames: [f('primary', 'front'), f('flash_on', 'flash')], retro: retroBad, hsrpExpected: true);
+      expect(d.liveness, 'not_established');
+      expect(d.status, 'review');
+      expect(d.verdict, 'suspect');
+      expect(d.paScore, 1.5);
       expect(d.positive, isNot(contains('retroreflection_passed')));
+    });
+
+    test('a failed flash WITH a prominent laptop in the photo is a reject', () {
+      final laptop = {'score': 2.0, 'devices': [], 'desk': [], 'reasons': ['a laptop is visible (82% sure, 38% of the frame)']};
+      final d = assessLiveness(frames: [LivenessFrame(role: 'primary', name: 'front', device: laptop), f('flash_on', 'flash')], retro: retroBad, hsrpExpected: true);
+      expect((d.status, d.liveness, d.verdict), ('reject', 'suspected_spoof', 'spoof'));
+      expect(d.paScore, 3.5);
+      expect(d.guidance.first, contains('not a screen'));
     });
 
     test('replay + a high learned recapture score is rejected', () {
@@ -242,14 +367,14 @@ void main() {
       expect(b.reasons, a.reasons);
     });
 
-    test('a specular hot-spot under flash is glare on glass: +1.0, a suspected spoof, never confirmed', () {
+    test('a specular hot-spot under flash alone: +0.5, a hint only, never confirmed, NOT called a spoof (real glossy plates glint)', () {
       final d = assessLiveness(frames: [f('primary', 'front'), f('flash_on', 'flash')], retro: retroSpot, hsrpExpected: true);
-      expect(d.liveness, 'suspected_spoof');
-      expect(d.paScore, 1.0);
-      expect(d.status, 'review');
+      expect(d.liveness, 'not_established');
+      expect(d.paScore, 0.5);
+      expect(d.status, 'no_flags');
       expect(d.positive, isNot(contains('retroreflection_passed')));
       expect(d.evidence['liveness_basis'], isEmpty);
-      expect(d.reasons.join(' '), contains('plate showed a specular hot-spot under flash, not a retroreflective response (+1.0)'));
+      expect(d.reasons.join(' '), contains('plate showed a specular hot-spot under flash, not a retroreflective response (+0.5)'));
       expect(d.notRun, isNot(contains('retroreflection'))); // the test ran
       final active = (d.evidence['active'] as Map)['retroreflection'] as Map;
       expect(active['verdict'], 'specular_hotspot');
@@ -267,19 +392,32 @@ void main() {
       expect(d.liveness, 'not_established');
     });
 
-    test('...nor when any frame looks suspicious', () {
+    test('...nor when two frames look suspicious (one outlier photo is not counted; the second-highest score is)', () {
       final d = assessLiveness(
           frames: [f('primary', 'front', rec: 0.05), f('angle', 'left', rec: 0.6)], planarity: [const PlanarityOutcome('left', nonPlanar)]);
       expect(d.liveness, isNot('confirmed'));
-      expect(d.paScore, 1.0);
+      expect(d.paScore, 0.0); // counted = the second-highest = 0.05
+      final e = assessLiveness(
+          frames: [f('primary', 'front', rec: 0.6), f('angle', 'left', rec: 0.6)], planarity: [const PlanarityOutcome('left', nonPlanar)]);
+      expect(e.liveness, isNot('confirmed'));
+      expect(e.paScore, 0.5);
     });
 
     test('a flat angle pair is one weak cue, counted once however many angles agree, and never confirms', () {
       final d = assessLiveness(
           frames: [f('primary', 'front'), f('angle', 'a'), f('angle', 'b')],
           planarity: [const PlanarityOutcome('a', flatPlanar), const PlanarityOutcome('b', flatPlanar)]);
-      expect(d.paScore, 0.5);
+      expect(d.paScore, 0.3);
       expect(d.liveness, 'not_established');
+    });
+
+    test('a plate that reads differently in two photos asks for a look (status review) but is NOT a doubt about the scene', () {
+      final d = assessLiveness(frames: [f('primary', 'front'), f('other', 'second')], readings: ['MH12AB1234', 'MH12AB9999']);
+      expect(d.status, 'review');
+      expect(d.verdict, isNot(anyOf('suspect', 'spoof')));
+      final p = assessLiveness(frames: [f('primary', 'front')], requireLiveness: true);
+      expect(p.status, 'review'); // a policy review is not a doubt about the scene either
+      expect(p.verdict, isNot('suspect'));
     });
 
     test('a single image: no_flags is NOT liveness, and it says so', () {
@@ -344,10 +482,16 @@ void main() {
       expect((d.evidence['not_run_reasons'] as Map)['retroreflection'], contains('no plate region'));
     });
 
-    test('the recapture score of a bundle is the MAX over frames', () {
-      final d = assessLiveness(frames: [f('primary', 'a', rec: 0.1), f('other', 'b', rec: 0.95)]);
-      expect(d.paScore, 2.0);
-      expect(d.reasons.join(), contains("highest learned recapture score is in frame 'b' (0.95)"));
+    test('the recapture score of a bundle is the SECOND-highest over frames: one outlier photo cannot flag, two agreeing photos do', () {
+      final one = assessLiveness(frames: [f('primary', 'a', rec: 0.1), f('other', 'b', rec: 0.95)]);
+      expect(one.paScore, 0.0);
+      expect(one.reasons.join(), contains("highest learned recapture score is in frame 'b' (0.95)"));
+      expect(one.reasons.join(), contains('the second highest, which is what counts, is 0.10'));
+      final two = assessLiveness(frames: [f('primary', 'a', rec: 0.93), f('other', 'b', rec: 0.95)]);
+      expect(two.paScore, 1.5);
+      expect(two.evidence['recapture_counted'], 0.93);
+      final alone = assessLiveness(frames: [f('primary', 'a', rec: 0.95)]);
+      expect(alone.paScore, 1.5); // one scored photo: that photo's score
     });
 
     test('unknown roles and an empty bundle are programming errors', () {
@@ -393,7 +537,8 @@ void main() {
     });
 
     test('a suspected spoof is reported as such by the app model', () {
-      final d = assessLiveness(frames: [f('primary', 'front'), f('flash_on', 'flash')], retro: retroBad, hsrpExpected: true);
+      final laptop = {'score': 2.0, 'devices': [], 'desk': [], 'reasons': ['a laptop is visible']};
+      final d = assessLiveness(frames: [LivenessFrame(role: 'primary', name: 'front', device: laptop), f('flash_on', 'flash')], retro: retroBad, hsrpExpected: true);
       final a = Authenticity.fromJson(jsonDecode(jsonEncode(d.toJson())) as Map<String, dynamic>);
       expect(a.isSpoofSuspected, isTrue);
       expect(a.isConfirmed, isFalse);

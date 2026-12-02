@@ -33,7 +33,9 @@ sys.path.insert(0, str(ML))
 OUT = ML.parent / "app" / "test" / "fixtures" / "golden"
 
 from tests.test_active import PLATE, W as TOY_W, _with_glare_patch, scenes, textured, to_u8, warp   # noqa: E402  (toy physics, shared with the Python tests)
+from tests.test_glass import scene as glass_scene                                                  # noqa: E402  (plate with black characters + a torch on glass / sheeting / paint)
 from vinplate.authenticity import Authenticator, Frame, assess_bundle        # noqa: E402
+from vinplate.authenticity.devices import Detection, device_evidence          # noqa: E402
 from vinplate.authenticity import bundle as B                                # noqa: E402
 from vinplate.authenticity.active import PlanarityResult, RetroResult, planarity, retroreflection  # noqa: E402
 from vinplate.authenticity.forensics import ForensicsReport                  # noqa: E402
@@ -85,9 +87,12 @@ def retro_golden() -> dict:
             "off": pack(off if off.ndim == 2 else off[..., 0]), "on": pack(on if on.ndim == 2 else on[..., 0]),
             "box": [int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1], "hsrp": hsrp,
             "expect": {"verdict": r.verdict, "ratio": num(r.ratio), "gain_plate": num(r.gain_plate), "gain_surround": num(r.gain_surround),
-                       "gain_spread": num(r.gain_spread), "hotspot": bool(r.hotspot), "reasons": list(r.reasons)}}
+                       "gain_spread": num(r.gain_spread), "hotspot": bool(r.hotspot), "power": num(r.power), "reasons": list(r.reasons),
+                       "glass": r.glass}}
 
-    for kind in ("real_hsrp", "screen", "print"):
+    # screen = edge-to-edge (the flash lights nothing measurable -> inconclusive); screen_in_room = the torch lights the room around it;
+    # real_hsrp_daylight = a real plate in strong ambient light (+12% on the plate, +2% everywhere else) -> inconclusive, never a spoof
+    for kind in ("real_hsrp", "screen", "print", "screen_in_room", "real_hsrp_daylight"):
         off, on = scenes(kind)
         add(kind, off[..., 0], on[..., 0])
     off, on = scenes("real_hsrp", 3)
@@ -95,6 +100,8 @@ def retro_golden() -> dict:
     add("hsrp_handshake_dim", off[..., 0], (shaken.astype(np.float32) * 0.85).astype(np.uint8)[..., 0])
     off, on = scenes("screen", 4)
     add("screen_handshake", off[..., 0], np.roll(on, 3, axis=1)[..., 0])
+    off, on = scenes("screen_in_room", 4)
+    add("screen_in_room_handshake", off[..., 0], np.roll(on, 3, axis=1)[..., 0])
     off, on = scenes("screen")
     add("not_hsrp", off[..., 0], on[..., 0], hsrp=False)
     add("flash_did_not_fire", off[..., 0], off[..., 0].copy())
@@ -114,6 +121,17 @@ def retro_golden() -> dict:
     boost = np.where(np.arange(TOY_W)[None, :] < 160, 0.05, 1.0)
     lin2 = np.where(PLATE, lo * 1.25 + (lin - lo * 1.25) * boost, lin)
     add("hsrp_nonuniform_gain", off[..., 0], to_u8(np.clip(lin2, 0, 1))[..., 0])
+    # --- the torch reflecting off glass (active.flash_glass): a plate with black characters; glass ADDS light, real surfaces SCALE it
+    for kind in ("glass_screen", "glass_screen_veil_only", "glass_screen_faint", "glass_screen_strong_veil", "real_hsrp", "real_hsrp_moderate", "real_hsrp_paint_lobe",
+                 "real_hsrp_hazy", "worn_plate", "worn_plate_paint_lobe", "matte_print", "daylight"):
+        off, on = glass_scene(kind)
+        add("g_" + kind, off[..., 0], on[..., 0])
+    off, on = glass_scene("glass_screen", 3)
+    add("g_glass_screen_handshake", off[..., 0], np.roll(np.roll(on, 3, axis=0), -4, axis=1)[..., 0])
+    off, on = glass_scene("glass_screen")
+    add("g_glass_screen_not_hsrp", off[..., 0], on[..., 0], hsrp=False)
+    off, on = glass_scene("worn_plate_paint_lobe")
+    add("g_worn_plate_paint_lobe_not_hsrp", off[..., 0], on[..., 0], hsrp=False)
     return {"h": H, "w": W, "cases": cases}
 
 
@@ -136,6 +154,19 @@ def _real_hotspot() -> dict:
 
 
 RETRO_HOTSPOT = _real_hotspot()
+
+
+def _real_glass(kind: str) -> dict:
+    """The canned flash results below are the REAL Python results for the toy scenes of tests/test_glass.py (text and all)."""
+    off, on = glass_scene(kind)
+    return retroreflection(off, on, PLATE, hsrp_expected=True).as_dict()
+
+
+RETRO_GLASS = _real_glass("glass_screen")                  # the torch was too strong to measure a ratio, but the glass shows: spoof
+RETRO_GLASS_HINT = _real_glass("worn_plate_paint_lobe")    # a glare lobe on a plate that did not respond: a hint only
+GLASS_2 = {"lobe": False, "lobe_area": 0.0, "lobe_outside": 0.0, "dead": True, "plate_u": 0.1, "veil": True, "contrast_ratio": 0.7, "score": 2.0,
+           "reasons": ["the torch lowered the plate's own contrast to 70% of what it was (canned)"]}
+GLASS_HALF = {**GLASS_2, "veil": True, "dead": False, "score": 0.5, "reasons": ["canned conflict: the plate lit up yet lost contrast"]}
 ATTACK_CONTEXT = {"score": 3.0, "url": True, "ui_words": ["DETAILS", "IMAGES", "RELATED", "SEARCH"], "text_lines": 31,
                   "reasons": ["a web address (URL) is visible in the scene", "browser / app interface words are visible: DETAILS, IMAGES, RELATED, SEARCH",
                               "31 separate lines of text are visible, far more than a vehicle scene normally has"]}
@@ -150,8 +181,23 @@ PLAN_LOW = {"verdict": "inconclusive", "residual_px": None, "baseline_px": 0.6, 
 PLAN_NP_TINY = {"verdict": "non_planar", "residual_px": 0.5, "baseline_px": 1.0, "tiles": 70, "inlier_frac": 0.5, "reasons": []}
 
 
-def fr(role, name, rec=None, prov=None, roi=True, size=(200, 200)):
-    return {"role": role, "name": name, "recapture": rec, "provenance": prov, "roi": roi, "size": list(size)}
+def fr(role, name, rec=None, prov=None, roi=True, size=(200, 200), dev=None):
+    return {"role": role, "name": name, "recapture": rec, "provenance": prov, "roi": roi, "size": list(size), "device": dev}
+
+
+def _dev(*dets):
+    """DeviceEvidence of the real Python reference for hand-made detections: (label, score, area_frac)."""
+    return device_evidence([Detection(l, sc, (0.0, 0.0, 10.0, 10.0), a) for l, sc, a in dets]).as_dict()
+
+
+DEV_NONE = _dev()
+DEV_LAPTOP = _dev(("laptop", 0.82, 0.38))                      # prominent + confident: a spoof cue by itself
+DEV_PHONE_SMALL = _dev(("phone", 0.65, 0.04))                  # confident but small / peripheral: a hint
+DEV_TV_UNSURE = _dev(("tv", 0.34, 0.30))                       # unsure: nearly nothing
+DEV_DESK = _dev(("laptop", 0.7, 0.2), ("keyboard", 0.6, 0.05))
+RETRO_WEAK = {"verdict": "inconclusive", "ratio": 1.1, "gain_plate": 1.12, "gain_surround": 1.02, "reasons": [
+    "the flash was too weak against the ambient light to test the plate: it brightened the surroundings by only 2% and the plate by 12% (needs >= 10% / 20%, 4x the measured noise). Retake in shade or at dusk, or closer."],
+    "gain_spread": None, "hotspot": False, "power": 0.02}
 
 
 def bundle3(rec=None, prov=None):
@@ -208,6 +254,34 @@ CASES = [
     dict(name="screen_context_on_a_single_image", frames=[fr("primary", "front")], retro=None, planarity=[], hsrp=False, context=ATTACK_CONTEXT),
     dict(name="padnet_clean_alone_never_confirms", frames=[fr("primary", "front", 0.003)], retro=None, planarity=[], hsrp=False),
     dict(name="padnet_clean_and_depth_never_confirms", frames=[fr("primary", "front", 0.003), fr("angle", "left", 0.003)], retro=None, planarity=[PLAN_NP], hsrp=False),
+    # ---- v2: screen / device evidence, recapture agreement, weak flash, verdicts
+    dict(name="v2_prominent_laptop_is_a_spoof_label_even_with_a_good_flash", frames=[fr("primary", "front", None, None, True, (200, 200), DEV_LAPTOP), fr("flash_on", "front_flash", None, None, True, (200, 200), DEV_NONE), fr("angle", "left", None, None, True, (200, 200), DEV_NONE)],
+         retro=RETRO_OK, planarity=[PLAN_NP], hsrp=True),
+    dict(name="v2_small_phone_is_only_a_hint", frames=[fr("primary", "front", None, None, True, (200, 200), DEV_PHONE_SMALL)], retro=None, planarity=[], hsrp=False),
+    dict(name="v2_unsure_tv_is_nearly_nothing", frames=[fr("primary", "front", None, None, True, (200, 200), DEV_TV_UNSURE)], retro=None, planarity=[], hsrp=False),
+    dict(name="v2_laptop_with_desk_equipment", frames=[fr("primary", "front", None, None, True, (200, 200), DEV_DESK)], retro=None, planarity=[], hsrp=False),
+    dict(name="v2_device_in_two_photos_gets_a_bonus", frames=[fr("primary", "front", None, None, True, (200, 200), DEV_PHONE_SMALL), fr("angle", "left", None, None, True, (200, 200), DEV_PHONE_SMALL)],
+         retro=None, planarity=[PLAN_FLAT], hsrp=False),
+    dict(name="v2_real_hsrp_with_clean_detectors_is_live", frames=[fr("primary", "front", 0.05, None, True, (200, 200), DEV_NONE), fr("flash_on", "front_flash", 0.05, None, True, (200, 200), DEV_NONE), fr("angle", "left", 0.05, None, True, (200, 200), DEV_NONE)],
+         retro=RETRO_OK, planarity=[PLAN_NP], hsrp=True),
+    dict(name="v2_clean_detectors_without_flash_is_likely_live_not_live", frames=[fr("primary", "front", 0.05, None, True, (200, 200), DEV_NONE), fr("angle", "left", 0.05, None, True, (200, 200), DEV_NONE)],
+         retro=None, planarity=[PLAN_NP], hsrp=False),
+    dict(name="v2_weak_flash_is_silent_and_says_what_to_do", frames=[fr("primary", "front", 0.05, None, True, (200, 200), DEV_NONE), fr("flash_on", "front_flash", 0.05, None, True, (200, 200), DEV_NONE), fr("angle", "left", 0.05, None, True, (200, 200), DEV_NONE)],
+         retro=RETRO_WEAK, planarity=[PLAN_LOW], hsrp=True),
+    dict(name="v2_one_outlier_recapture_photo_cannot_flag", frames=bundle3([0.1, 0.95, 0.1]), retro=RETRO_OK, planarity=[PLAN_NP], hsrp=True),
+    dict(name="v2_two_agreeing_recapture_photos_are_flagged", frames=bundle3([0.1, 0.95, 0.92]), retro=RETRO_OK, planarity=[PLAN_NP], hsrp=True),
+    dict(name="v2_failed_flash_and_flat_motion_is_a_review_not_a_label", frames=bundle3(), retro=RETRO_BAD, planarity=[PLAN_FLAT], hsrp=True),
+    # ---- the torch reflecting off glass in front of the scene
+    dict(name="glass_screen_when_the_torch_was_too_strong_is_a_spoof", frames=bundle3()[:2], retro=RETRO_GLASS, planarity=[], hsrp=True),
+    dict(name="glass_screen_with_all_three_photos", frames=bundle3(0.05), retro=RETRO_GLASS, planarity=[PLAN_NP], hsrp=True),
+    dict(name="glass_hint_alone_is_not_flagged", frames=bundle3()[:2], retro=RETRO_GLASS_HINT, planarity=[], hsrp=True),
+    dict(name="glass_does_not_stack_with_a_failed_flash", frames=bundle3()[:2], retro={**RETRO_BAD, "glass": GLASS_2}, planarity=[], hsrp=True),
+    dict(name="glass_weaker_than_a_failed_flash_is_ignored", frames=bundle3()[:2], retro={**RETRO_BAD, "glass": {**GLASS_HALF, "dead": True}}, planarity=[], hsrp=True),
+    dict(name="glass_conflict_keeps_the_retroreflective_pass", frames=bundle3(), retro={**RETRO_OK, "glass": GLASS_HALF}, planarity=[PLAN_NP], hsrp=True),
+    dict(name="glass_plus_laptop_is_a_reject", frames=[fr("primary", "front", None, None, True, (200, 200), DEV_LAPTOP), fr("flash_on", "front_flash"), fr("angle", "left")],
+         retro=RETRO_GLASS, planarity=[PLAN_FLAT], hsrp=True),
+    dict(name="v2_failed_flash_plus_laptop_is_a_reject", frames=[fr("primary", "front", None, None, True, (200, 200), DEV_LAPTOP), fr("flash_on", "front_flash"), fr("angle", "left")],
+         retro=RETRO_BAD, planarity=[PLAN_FLAT], hsrp=True),
 ]
 
 
@@ -225,12 +299,14 @@ def run_case(c: dict) -> dict:
     for f in c["frames"]:
         h, w = f["size"][1], f["size"][0]
         frames.append(Frame(np.zeros((h, w, 3), np.uint8), f["role"], payload=(json.dumps(f["provenance"]).encode() if f["provenance"] is not None else None),
-                            roi=((20, 20, w - 20, h - 20) if f["roi"] else None), name=f["name"]))
+                            roi=((20, 20, w - 20, h - 20) if f["roi"] else None), name=f["name"], device=f.get("device")))
     d = assess_bundle(frames, authenticator=auth, hsrp_expected=c.get("hsrp", False), require_liveness=c.get("require", False), readings=c.get("readings"),
                       screen_context=c.get("context"))
     return {"status": d.status, "liveness": d.liveness, "pa_score": d.pa_score, "positive": list(d.positive), "not_run": list(d.not_run),
             "basis": d.evidence["liveness_basis"], "reasons": list(d.reasons), "not_run_reasons": d.evidence["not_run_reasons"],
-            "read_conflicts": d.evidence["read_conflicts"], "screen_context": d.evidence.get("screen_context")}
+            "read_conflicts": d.evidence["read_conflicts"], "screen_context": d.evidence.get("screen_context"),
+            "verdict": d.verdict, "guidance": list(d.guidance), "live_score": d.live_score,
+            "recapture_counted": d.evidence.get("recapture_counted"), "device_score": d.evidence.get("device_score")}
 
 
 def cases_golden() -> dict:
@@ -238,7 +314,7 @@ def cases_golden() -> dict:
     for c in CASES:
         # the recorded retro result is only fed to Python when a flash frame exists and a plate region does
         exp = run_case(c)
-        out.append({"name": c["name"], "frames": [{k: f[k] for k in ("role", "name", "recapture", "provenance")} for f in c["frames"]],
+        out.append({"name": c["name"], "frames": [{k: f[k] for k in ("role", "name", "recapture", "provenance", "device")} for f in c["frames"]],
                     "retro": c.get("retro"), "retro_skip_reason": c.get("retro_skip"), "planarity": c.get("planarity", []),
                     "skipped_angle_frames": c.get("skipped", []), "hsrp": c.get("hsrp", False), "require_liveness": c.get("require", False),
                     "readings": c.get("readings"), "screen_context": c.get("context"), "expect": exp})

@@ -28,6 +28,18 @@
 //    hot-spot rule on top of it is the same arithmetic as active.gain_uniformity, with the same
 //    thresholds (see liveness_test.dart for the cross-check against Python on generated frames).
 // All thresholds are PROVISIONAL and have only met toy physics and simulated attacks.
+//
+// v2 (2026-11-25, see docs/LIVENESS.md): the decision now also weighs
+//   * SCREEN / DEVICE evidence (a laptop, monitor, TV or phone in the photo, from the on-device YOLOX detector);
+//   * recapture-model AGREEMENT between photos (one outlier photo cannot flag a bundle);
+//   * a flash test that stays SILENT when the torch lit nothing measurable (daylight): `not_retroreflective` is now +1.5, a
+//     hot-spot +0.5 (a real HSRP plate is glossy too), planar motion +0.3;
+//   * GLASS evidence from the torch pair (checks.dart `flashGlass`, 2026-11-25): the torch reflecting off a screen's glass adds light to
+//     everything, so the plate loses contrast and does not light up like sheeting. It is measured whatever the ratio test says (that one
+//     stays silent when the torch was too strong, exactly when a screen's glare is most obvious) and counts 0.5-2.5, replacing the
+//     weaker ratio cue instead of adding to it;
+// and it ends in one of four user-facing verdicts (`verdict`): live | likely_live | suspect | spoof (+ `unverified` when too little
+// ran), with plain-language retake `guidance`. `status` / `liveness` keep their old meaning so stored results still load.
 library;
 
 import 'dart:math' as math;
@@ -43,6 +55,13 @@ const _roles = ['primary', 'flash_on', 'angle', 'other'];
 /// Mirrors fusion.REVIEW_AT / REJECT_AT, bundle.SCREEN_SPOOF_AT and bundle's min planarity baseline.
 const reviewAt = 1.0, rejectAt = 3.0, screenSpoofAt = 1.0, minBaselinePx = 1.5;
 
+/// The pa score from which a bundle is LABELLED a suspected spoof (agreeing evidence), and the device score that is a spoof cue on its
+/// own (a confident, prominent laptop / monitor / TV / phone: the photographed thing is the device).
+const spoofAt = 2.0, deviceSpoofAt = 1.5;
+
+/// Positive evidence needed for `liveness == confirmed`: only a passed, uniform flash retroreflection on an HSRP plate reaches it.
+const liveConfirmAt = 2.0;
+
 /// Mirrors active.MAX_GAIN_SPREAD / HOTSPOT_P90_OVER_P50 / HOTSPOT_MAX_MEDIAN_GAIN / GAIN_MIN_PIXELS
 /// and retroreflection()'s min_ratio / max_ratio. All PROVISIONAL.
 const maxGainSpread = 2.5, hotspotP90OverP50 = 3.0, hotspotMaxMedianGain = 2.0, gainMinPixels = 50;
@@ -55,7 +74,7 @@ const retroMinRatio = 2.5, retroMaxRatio = 1.4;
 const _hardNotASpoofClaim = {'undecodable', 'c2pa_unreadable', 'c2pa_invalid'};
 
 class LivenessFrame {
-  const LivenessFrame({required this.role, this.name = '', this.provenance, this.recapture});
+  const LivenessFrame({required this.role, this.name = '', this.provenance, this.recapture, this.device});
 
   /// primary | flash_on | angle | other
   final String role;
@@ -66,6 +85,9 @@ class LivenessFrame {
 
   /// PadNet score in 0..1 for this frame, or null if the model did not run on it.
   final double? recapture;
+
+  /// `DeviceEvidence.toJson()` for this frame (score 0..3, devices, desk, reasons), or null when the detector did not run on it.
+  final Map<String, dynamic>? device;
 }
 
 class PlanarityOutcome {
@@ -85,10 +107,22 @@ class LivenessDecision {
     this.paScore = 0,
     this.perFrame = const [],
     this.evidence = const {},
+    this.verdict = 'unverified',
+    this.guidance = const [],
+    this.liveScore = 0,
   });
 
   final String status; // no_flags | review | reject
   final String liveness; // confirmed | suspected_spoof | not_established
+
+  /// live | likely_live | suspect | spoof | unverified - the one-line answer to "is this a real car?"
+  final String verdict;
+
+  /// plain-language things to change on the next attempt (empty when nothing would help)
+  final List<String> guidance;
+
+  /// positive physical evidence collected (>= [liveConfirmAt] confirms liveness)
+  final double liveScore;
   final String assurance;
   final List<String> reasons, notRun, positive;
   final double paScore;
@@ -99,6 +133,9 @@ class LivenessDecision {
   Map<String, dynamic> toJson() => {
         'status': status,
         'liveness': liveness,
+        'verdict': verdict,
+        'guidance': guidance,
+        'live_score': liveScore,
         'assurance': assurance,
         'reasons': reasons,
         'not_run': notRun,
@@ -189,12 +226,21 @@ RgbImage? matchSize(RgbImage ref, RgbImage mov) {
 /// The flash test's verdict (port of active.RetroResult): checks.dart's `RetroResult` has no room for
 /// the uniformity result, so the bundle works with this one.
 class FlashTest {
-  const FlashTest(this.verdict, {this.ratio, this.gainPlate, this.gainSurround, this.reasons = const [], this.gainSpread, this.hotspot = false});
+  const FlashTest(this.verdict,
+      {this.ratio, this.gainPlate, this.gainSurround, this.reasons = const [], this.gainSpread, this.hotspot = false, this.power, this.glass});
 
   /// retroreflective | not_retroreflective | specular_hotspot | inconclusive
   final String verdict;
   final double? ratio, gainPlate, gainSurround;
   final List<String> reasons;
+
+  /// The torch reflecting off glass in front of the scene (a screen, a laminated print), measured whatever the verdict above: the ratio test
+  /// stays silent when the torch was too strong for the exposure, which is exactly when a screen's glare is most obvious.
+  final GlassEvidence? glass;
+
+  /// how strongly the flash lit ordinary diffuse surfaces (gain - 1). A `not_retroreflective` verdict needs this to be
+  /// clearly above the measured noise: in daylight the flash lights nothing and the test must stay silent.
+  final double? power;
 
   /// p90/p10 of the per-pixel flash gain over the plate background (1.0 = perfectly uniform)
   final double? gainSpread;
@@ -202,8 +248,8 @@ class FlashTest {
   /// the gain is concentrated in a small bright spot (glare on glass), not plate-wide
   final bool hotspot;
 
-  static FlashTest fromRetro(RetroResult r) =>
-      FlashTest(r.verdict, ratio: r.ratio, gainPlate: r.gainPlate, gainSurround: r.gainSurround, reasons: r.reasons);
+  static FlashTest fromRetro(RetroResult r, {GlassEvidence? glass}) =>
+      FlashTest(r.verdict, ratio: r.ratio, gainPlate: r.gainPlate, gainSurround: r.gainSurround, reasons: r.reasons, power: r.power, glass: glass);
 
   Map<String, dynamic> toJson() => {
         'verdict': verdict,
@@ -213,6 +259,8 @@ class FlashTest {
         'reasons': reasons,
         'gain_spread': gainSpread,
         'hotspot': hotspot,
+        'power': power,
+        'glass': glass?.toJson(),
       };
 }
 
@@ -367,25 +415,66 @@ double? _r3(double? v) => v == null ? null : _r(v, 3);
   return (bx * f, by * f);
 }
 
+/// Whole-pixel shift (dx, dy) of [on] against [off] for the glass analysis ("the content of [off] at p sits at p + d in [on]"), in [off]'s
+/// pixels. Phase correlation on the square root of the box-averaged linear luminance at the analysis scale (~[glassTarget] px): what the
+/// Python reference's `align_translation` does, on a frame small enough to be quick. Phase correlation finds a shift of any size (the
+/// block search of [alignForGain] only reaches +-20 px) and does not mind a glare lobe, a plate that lit up, or a change of exposure.
+(int, int) alignPhase(Rgb off, Rgb on) {
+  final f = math.max(1, (math.max(off.w, off.h) + glassTarget ~/ 2) ~/ glassTarget);
+  final w = math.min(off.w, on.w) ~/ f, h = math.min(off.h, on.h) ~/ f;
+  if (w < 32 || h < 32) return (0, 0);
+  final a = Float64List(w * h), b = Float64List(w * h);
+  final inv = 1.0 / (f * f);
+  for (var y = 0; y < h; y++) {
+    for (var x = 0; x < w; x++) {
+      var so = 0.0, sn = 0.0;
+      for (var j = 0; j < f; j++) {
+        for (var i = 0; i < f; i++) {
+          so += lum(off, x * f + i, y * f + j);
+          sn += lum(on, x * f + i, y * f + j);
+        }
+      }
+      a[y * w + x] = math.sqrt(so * inv);
+      b[y * w + x] = math.sqrt(sn * inv);
+    }
+  }
+  final (sx, sy, _) = phaseShift(b, a, h, w); // the displacement that moves [on] onto [off]
+  return (-pyRound(sx) * f, -pyRound(sy) * f);
+}
+
 /// checks.dart's `retroreflection` plus the uniformity / hot-spot rule of active.retroreflection:
 ///  * guards (non-HSRP, too small, no flash, saturated, too dark, no headroom) -> unchanged;
 ///  * a hot-spot -> `specular_hotspot` (glare on a glossy surface), whatever the ratio;
 ///  * ratio >= 2.5 -> `retroreflective` only when the gain is uniform (p90/p10 <= 2.5), otherwise
 ///    `inconclusive` with a reason: it is not accepted as proof;
-///  * ratio <= 1.4 -> `not_retroreflective`; in between -> `inconclusive` (grey zone).
-FlashTest judgeFlash(Rgb off, Rgb on, Box plate, {required bool hsrpExpected, bool align = true}) {
-  final base = retroreflection(off, on, plate, hsrpExpected: hsrpExpected, align: align);
+///  * below that: `not_retroreflective` ONLY when the flash demonstrably lit the surroundings (power >= max(0.10, 4 x noise)) and the
+///    plate did not outshine them (ratio <= 1.4); a flash that lit nothing measurable (daylight, shade) is `inconclusive`
+///    with a reason - it used to be called a failed retroreflection, i.e. a screen.
+/// [noise]: the 1-sigma noise of a no-flash gain, measured from two flash-OFF frames (see [gainNoise]).
+FlashTest judgeFlash(Rgb off, Rgb on, Box plate, {required bool hsrpExpected, bool align = true, double noise = defaultNoise}) {
+  final base = retroreflection(off, on, plate, hsrpExpected: hsrpExpected, align: align, noise: noise);
   final baseRatio = base.ratio;
-  if (baseRatio == null) return FlashTest.fromRetro(base); // a guard fired: nothing was measured
+  // whatever the ratio test says (even "the torch was too strong to measure", or a painted plate): is the torch reflecting off glass?
+  var gdx = 0, gdy = 0;
+  if (align) (gdx, gdy) = alignPhase(off, on);
+  final glass = flashGlass(off, on, plate, hsrpExpected: hsrpExpected, dx: gdx, dy: gdy);
+  if (baseRatio == null) return FlashTest.fromRetro(base, glass: glass); // a guard fired: no ratio was measured
   var dx = 0, dy = 0;
   if (align) (dx, dy) = alignForGain(off, on, plate);
   final (spread, hotspot) = flashGainUniformity(off, on, plate, dx: dx, dy: dy);
   final ratio = _r3(baseRatio)!; // Python compares the rounded ratio
   FlashTest make(String verdict, List<String> reasons) => FlashTest(verdict,
-      ratio: ratio, gainPlate: _r3(base.gainPlate), gainSurround: _r3(base.gainSurround), reasons: reasons, gainSpread: _r3(spread), hotspot: hotspot);
+      ratio: ratio,
+      gainPlate: _r3(base.gainPlate),
+      gainSurround: _r3(base.gainSurround),
+      reasons: reasons,
+      gainSpread: _r3(spread),
+      hotspot: hotspot,
+      power: _r3(base.power),
+      glass: glass);
   if (hotspot) {
     // A bright spot on an otherwise unchanged plate is a reflection of the flash on a glossy surface (the
-    // glass of a screen, a laminated print), not the plate-wide return of retroreflective sheeting.
+    // glass of a screen, a laminated print, ALSO the smooth film of a real HSRP plate seen square-on): weak evidence.
     return make('specular_hotspot', [
       'the flash lit a small hot-spot on the plate while the rest barely changed: that is glare on a '
           'glossy surface (a screen or print), not the plate-wide return of retroreflective sheeting'
@@ -398,18 +487,18 @@ FlashTest judgeFlash(Rgb off, Rgb on, Box plate, {required bool hsrpExpected, bo
           'retroreflective sheeting brightens evenly, so this is not accepted as proof'
     ]);
   }
-  if (ratio <= retroMaxRatio) return make('not_retroreflective', base.reasons);
-  return make('inconclusive', const ['ratio in the grey zone between retroreflective and not']);
+  // below the retroreflective ratio: the base verdict (not_retroreflective / inconclusive) already carries the weak-flash gate and its reasons
+  return make(base.verdict == 'not_retroreflective' ? 'not_retroreflective' : 'inconclusive', base.reasons.isEmpty ? const ['ratio in the grey zone between retroreflective and not'] : base.reasons);
 }
 
 /// Flash-off vs flash-on for one bundle: returns (result, reasonItWasNotRun). Wraps [judgeFlash]
 /// with the bundle's mask rule and size matching.
-(FlashTest?, String?) runFlashTest(RgbImage primary, RgbImage flashOn, (int, int, int, int)? roi, {required bool hsrpExpected}) {
+(FlashTest?, String?) runFlashTest(RgbImage primary, RgbImage flashOn, (int, int, int, int)? roi, {required bool hsrpExpected, double noise = defaultNoise}) {
   if (roi == null) return (null, 'no plate region (ROI) for the primary frame, so no plate mask can be built');
   final on = matchSize(primary, flashOn);
   if (on == null) return (null, 'flash-on frame has a different aspect ratio than the primary frame');
   Rgb conv(RgbImage i) => Rgb(i.width, i.height, i.rgb);
-  return (judgeFlash(conv(primary), conv(on), erodedPlateBox(roi), hsrpExpected: hsrpExpected), null);
+  return (judgeFlash(conv(primary), conv(on), erodedPlateBox(roi), hsrpExpected: hsrpExpected, noise: noise), null);
 }
 
 // --------------------------------------------------------------------------- decision
@@ -475,15 +564,39 @@ LivenessDecision assessLiveness({
     final s = frames[i].recapture;
     if (s != null) recapture[names[i]] = s;
   }
+  // The learned model has only ever met simulated attacks and a few public recapture sets, so ONE photo's score may not flag a bundle:
+  // the SECOND-highest score counts (with one scored photo, that photo's). Two photos of one scene that both look like a recapture
+  // are far more likely a recapture than one outlier.
   double? modelRecapture;
   if (recapture.isEmpty) {
     notRunWhy['recapture'] = 'no recapture model loaded';
   } else {
-    final worst = recapture.entries.reduce((a, b) => b.value > a.value ? b : a);
-    modelRecapture = worst.value;
-    if (worst.value >= 0.5) notes.add("highest learned recapture score is in frame '${worst.key}' (${worst.value.toStringAsFixed(2)})");
+    final sorted = recapture.entries.toList()..sort((a, b) => b.value.compareTo(a.value));
+    modelRecapture = sorted.length > 1 ? sorted[1].value : sorted.first.value;
+    if (sorted.first.value >= 0.5) {
+      notes.add("highest learned recapture score is in frame '${sorted.first.key}' (${sorted.first.value.toStringAsFixed(2)})"
+          "${sorted.length > 1 ? '; the second highest, which is what counts, is ${sorted[1].value.toStringAsFixed(2)}' : ''}");
+    }
   }
   notRunWhy['forensics'] = 'pixel forensics not available on device';
+
+  // ---- screen / device evidence: a laptop, monitor, TV or phone in the photo ---------------------
+  var deviceScore = 0.0, deviceFrames = 0, deviceRan = 0;
+  final deviceReasons = <String>[];
+  for (var i = 0; i < frames.length; i++) {
+    final d = frames[i].device;
+    if (d == null) continue;
+    deviceRan++;
+    final sc = (d['score'] as num?)?.toDouble() ?? 0.0;
+    if (sc <= 0) continue;
+    deviceFrames++;
+    deviceScore = math.max(deviceScore, sc);
+    for (final r in (d['reasons'] as List? ?? const [])) {
+      deviceReasons.add("[${names[i]}] $r");
+    }
+  }
+  if (deviceFrames >= 2) deviceScore = math.min(3.0, deviceScore + 0.3); // seen in more than one photo
+  if (deviceRan == 0) notRunWhy['device'] = 'the screen detector was not loaded';
 
   // ---- flash: retroreflection -----------------------------------------------------
   final flashIdx = [for (var i = 0; i < frames.length; i++) if (frames[i].role == 'flash_on') i];
@@ -536,7 +649,7 @@ LivenessDecision assessLiveness({
     conflicts = readConflicts(readings, readings.length == frames.length ? names : null);
   }
 
-  // ---- fuse (port of fusion.decide) -----------------------------------------------
+  // ---- fuse: attack evidence (port of fusion.decide, v2 weights) ------------------------------
   final reasons = <String>[];
   var reject = false, review = false;
   for (final f in hard) {
@@ -549,8 +662,12 @@ LivenessDecision assessLiveness({
   }
   var pa = 0.0;
   final parts = <String>[];
+  if (deviceScore > 0) {
+    pa += deviceScore;
+    parts.add('a screen or device is visible in the photo (+${_g(deviceScore)}): ${deviceReasons.take(2).join('; ')}');
+  }
   if (modelRecapture != null) {
-    final w = modelRecapture >= 0.9 ? 2.0 : (modelRecapture >= 0.5 ? 1.0 : 0.0);
+    final w = modelRecapture >= 0.9 ? 1.5 : (modelRecapture >= 0.7 ? 1.0 : (modelRecapture >= 0.5 ? 0.5 : 0.0));
     if (w > 0) {
       pa += w;
       parts.add('learned recapture score ${modelRecapture.toStringAsFixed(2)} (+${w.toStringAsFixed(1)})');
@@ -558,15 +675,24 @@ LivenessDecision assessLiveness({
   }
   final retroV = activeRetro?.verdict;
   final positive = <String>[];
-  if (retroV == 'not_retroreflective') {
-    pa += 2.0;
-    parts.add('plate did not retroreflect under flash (+2.0)');
+  final glass = activeRetro?.glass;
+  final glassScore = glass?.score ?? 0.0;
+  final retroW = retroV == 'not_retroreflective' ? 1.5 : (retroV == 'specular_hotspot' ? 0.5 : 0.0);
+  if (glass != null && glassScore > retroW) {
+    // the torch reflected off glass IN FRONT of the scene (checks.dart flashGlass): additive light, the plate's own contrast lost. It
+    // replaces the weaker ratio cue instead of adding to it (it is the same flash event), but never lowers it.
+    pa += glassScore;
+    parts.add('the torch reflected off glass in front of the scene - a screen or a laminated print (+${_g(glassScore)}): ${glass.reasons.join('; ')}');
+  } else if (retroV == 'not_retroreflective') {
+    // the flash demonstrably lit the surroundings and the plate did not glow. Real HSRP plates can fail this (old, dirty, wet,
+    // photographed at a steep angle, or the user said HSRP for a painted plate), so it is evidence, not a verdict.
+    pa += 1.5;
+    parts.add('the flash lit the surroundings but the plate did not retroreflect (+1.5)');
   } else if (retroV == 'specular_hotspot') {
-    pa += 1.0;
-    parts.add('plate showed a specular hot-spot under flash, not a retroreflective response (+1.0)');
-  } else if (retroV == 'retroreflective') {
-    positive.add('retroreflection_passed');
+    pa += 0.5; // a real HSRP plate is glossy too: a glint is only a hint
+    parts.add('plate showed a specular hot-spot under flash, not a retroreflective response (+0.5)');
   }
+  if (retroV == 'retroreflective') positive.add('retroreflection_passed');
   final ctxScore = (screenContext?['score'] as num?)?.toDouble() ?? 0.0;
   if (ctxScore > 0.0) {
     pa += ctxScore;
@@ -574,8 +700,8 @@ LivenessDecision assessLiveness({
     parts.add('screen / interface context in the scene (+${_g(ctxScore)}): ${ctxReasons.join('; ')}');
   }
   if (activePlan?.verdict == 'planar') {
-    pa += 0.5;
-    parts.add('scene motion fits a single plane (+0.5)');
+    pa += 0.3;
+    parts.add('scene motion fits a single plane (+0.3)');
   }
   if (pa >= rejectAt) {
     reject = true;
@@ -588,6 +714,9 @@ LivenessDecision assessLiveness({
   }
   reasons.addAll(notes);
   var status = reject ? 'reject' : (review ? 'review' : 'no_flags');
+  // the status BEFORE the read-consistency and policy bumps: only attack evidence / provenance makes a capture `suspect`; a plate that
+  // reads differently in two photos (glare) or a `require liveness` policy asks the person to look, but is not a doubt about the scene
+  final baseStatus = status;
   if (conflicts.isNotEmpty) {
     status = _bump(status, 'review');
     reasons.addAll(conflicts);
@@ -595,6 +724,7 @@ LivenessDecision assessLiveness({
 
   final notRun = <String>[
     if (modelRecapture == null) 'recapture',
+    if (deviceRan == 0) 'device',
     'tamper', // no trained text-edit / AI-image detectors exist on or off device
     'ai_generated',
     if (activeRetro == null || activeRetro.verdict == 'inconclusive') 'retroreflection',
@@ -603,17 +733,32 @@ LivenessDecision assessLiveness({
   ];
 
   // ---- liveness: positive physical evidence only ----------------------------------
+  var lv = 0.0;
   final basis = <String>[];
-  if (retroV == 'retroreflective' && hsrpExpected) basis.add('retroreflection_passed');
+  if (retroV == 'retroreflective' && hsrpExpected) {
+    basis.add('retroreflection_passed');
+    lv += 2.0;
+  }
   if (nonPlanar.isNotEmpty) {
     // supporting evidence ONLY: a screen held in front of a real background also shows depth
     positive.add('parallax_non_planar');
+    lv += 0.7;
   }
   final spoofClaim = hard.any((f) => !_hardNotASpoofClaim.contains(f.code));
+  // `suspected_spoof` needs AGREEING evidence (pa >= spoofAt), a prominent confident device, screen text in the scene, or a declared
+  // screen / print origin. A single weak cue (a mid recapture score, a flash glint) only raises the status to `review`.
+  final spoofLabel = pa >= spoofAt || deviceScore >= deviceSpoofAt || ctxScore >= screenSpoofAt || spoofClaim;
+  // "nothing suspicious found by the detectors that DID run" is worth a little, never enough to confirm
+  final detectorsRan = (deviceRan > 0 ? 1 : 0) + (modelRecapture != null ? 1 : 0) + 1; // the scene-text reader always runs
+  final cleanSweep = !spoofLabel && pa < 0.5 && deviceScore == 0 && ctxScore == 0 && detectorsRan >= 3 && (modelRecapture ?? 0) < 0.3;
+  if (cleanSweep) {
+    positive.add('no_screen_signs');
+    lv += 0.5;
+  }
   final String liveness;
-  if (pa >= reviewAt || retroV == 'not_retroreflective' || retroV == 'specular_hotspot' || ctxScore >= screenSpoofAt || spoofClaim) {
+  if (spoofLabel) {
     liveness = 'suspected_spoof';
-  } else if (basis.isNotEmpty && status != 'reject') {
+  } else if (lv >= liveConfirmAt && basis.isNotEmpty && status != 'reject') {
     liveness = 'confirmed';
   } else {
     liveness = 'not_established';
@@ -634,16 +779,45 @@ LivenessDecision assessLiveness({
   }
   if (recapture.isNotEmpty && recapture.values.reduce(math.max) < 0.5) {
     reasons.add('the learned screen / print model scored this bundle clean, but a clean score is never used as proof of a live '
-        'scene: it was trained on simulated attacks only and has scored a real monitor photo as genuine');
+        'scene: it has only ever met simulated attacks and public recapture sets, and has scored a real monitor photo as genuine');
   }
   if (requireLiveness && liveness != 'confirmed') {
     status = _bump(status, 'review');
     reasons.add('liveness required but ${liveness.replaceAll('_', ' ')}');
   }
 
+  // ---- the one-line verdict and the retake guidance -------------------------------------------
+  final String verdict;
+  if (baseStatus == 'reject' || spoofLabel) {
+    verdict = 'spoof';
+  } else if (baseStatus == 'review') {
+    verdict = 'suspect';
+  } else if (liveness == 'confirmed') {
+    verdict = 'live';
+  } else if (detectorsRan >= 3) {
+    verdict = 'likely_live';
+  } else {
+    verdict = 'unverified';
+  }
+  final guidance = <String>[
+    if (deviceScore > 0 || ctxScore > 0 || glassScore >= 1.0) 'Photograph the vehicle itself - not a screen, phone, tablet or print.',
+    if (retro != null && retro.verdict == 'inconclusive' && retro.reasons.any((r) => r.contains('too weak')))
+      'For the strongest check, take the front photo in shade or at dusk, or from about 1 m, so the torch can light the plate.',
+    // not when the glare IS the evidence: "stand further back" would send the person to retake a screen
+    if (retro != null && retro.verdict == 'inconclusive' && glassScore < 1.0 && retro.reasons.any((r) => r.contains('headroom') || r.contains('too strong')))
+      'The torch was too strong for the exposure: stand a little further back for the front photo.',
+    if (notRunWhy['recapture']?.contains('smaller than one native patch') ?? false) 'Move closer so the plate fills about a third of the frame.',
+    if (angleIdx.isNotEmpty && notRunWhy.containsKey('planarity') && activePlan?.verdict == 'inconclusive')
+      'Between the photos, step a full 30 cm sideways (move your feet, do not just turn the phone) and keep the plate in frame.',
+    if (verdict == 'spoof' || verdict == 'suspect') 'Retake all the photos outdoors or in good light, with the real vehicle in view.',
+  ];
+
   return LivenessDecision(
     status: status,
     liveness: liveness,
+    verdict: verdict,
+    guidance: guidance,
+    liveScore: _r(lv, 2),
     assurance: 'none',
     reasons: reasons.toSet().toList(),
     notRun: notRun,
@@ -656,6 +830,7 @@ LivenessDecision assessLiveness({
           'name': names[i],
           'role': frames[i].role,
           'recapture': frames[i].recapture == null ? null : _r(frames[i].recapture!, 3),
+          'device': frames[i].device,
           'provenance': {
             'hard': [for (final f in frames[i].provenance ?? const <Finding>[]) if (f.severity == 'hard') f.code],
             'soft': [for (final f in frames[i].provenance ?? const <Finding>[]) if (f.severity == 'soft') f.code],
@@ -665,6 +840,9 @@ LivenessDecision assessLiveness({
     evidence: {
       'liveness_basis': basis,
       'recapture_by_frame': {for (final e in recapture.entries) e.key: _r(e.value, 3)},
+      'recapture_counted': modelRecapture == null ? null : _r(modelRecapture, 3),
+      'device_score': _r(deviceScore, 2),
+      'glass_score': _r(glassScore, 2),
       'planarity_by_frame': {for (final p in planarity) p.name: p.result.toJson()},
       'read_conflicts': conflicts,
       'not_run_reasons': notRunWhy,

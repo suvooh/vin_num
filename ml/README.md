@@ -20,8 +20,10 @@ from `eval --synthetic` is a plumbing check, not a claim about real photographs.
 | Provenance (EXIF, XMP/IPTC DigitalSourceType, AI-tool markers, C2PA read/verify, EXIF-thumbnail check) | built, tested; valid-C2PA path **not** covered by a test (needs a signing fixture) | `tests/test_authenticity.py` |
 | Classical forensics (ELA, noise residual, moire, chroma-moire, banding, JPEG grid) | built, thresholds **provisional** (weakly calibrated on ~100 real photos) | `tests/test_authenticity.py`, `eval/pad_eval.py` |
 | **Screen / print recapture simulator** (sub-pixel lattices, halftone, glass reflections, banding) | built, eyeball-checked against physics, **not validated on real devices** | `synth/recapture.py` |
-| **Learned recapture detector** (PadNet, native-res patches, 0.24M params) | **trained on CPU in 27 min, simulated attacks only**; INT8 verified lossless | see "Presentation attacks" |
+| **Learned recapture detector** (PadNet, native-res patches, 0.24M params) | v1: simulated attacks only (27 min CPU), **AUC 0.53 on REAL recaptures**; v2: trained on real recaptures (`training/train_pad2.py`) | see "Presentation attacks" and `docs/LIVENESS.md` |
+| **Screen / device detector** (`authenticity/devices.py`, YOLOX-tiny COCO, Apache-2.0) | measured on real Open Images photos: 89.5 % of prominent devices, 0 false alarms on 271 car photos | `eval/devices_eval.py` |
 | **Active physical checks**: flash retroreflection, planarity | built; tested against a **toy physics model only**; not validated on real captures | `tests/test_active.py` |
+| **Torch reflecting off glass** (`active.flash_glass`: the plate loses contrast under the torch, does not light up like sheeting, glare lobe) | built 2026-11-25 from **one real attack pair** (a phone photographing a video of a plate) + toy physics; no real negative pairs yet | `tests/test_glass.py`, `docs/LIVENESS.md` section 4.4 |
 | Authenticity fusion (reject / review / no_flags + assurance + presentation-attack score) | built, tested | `tests/test_authenticity.py` |
 | Integration: `Authenticator.assess(capture bundle)` | built, tested | `vinplate/authenticity/assess.py` |
 | Licence audit (policy-driven; packages + datasets + models + fonts) | built | `scripts/license_audit.py`, `licenses/` |
@@ -109,6 +111,12 @@ Measured on **simulated** attacks (`synth/recapture.py`) of **real Open Images p
 | classical chroma-moire / banding | 0.72 / 0.64 | 0.75 / 0.55 |
 | **PadNet** (AUC; INT8 identical) | **0.993**, and **0.996 at display pitches never trained on** | **0.959** |
 | PadNet detection @ 5% false pos. | 98% | 80% |
+
+> **Update 2026-11-25 - measured on REAL recaptures (`eval/pad_real_eval.py`, 1,292 images, held-out displays):** PadNet v1 scores
+> **AUC 0.53** (a coin flip) and catches 0 of 29 real 4K phone photos of screens at a 5 % false-alarm rate; the classical moire statistics
+> score AUC 0.50-0.72. The table below is a simulator number and says nothing about real screens. The v2 recipe (real UHDM / face-spoof
+> data, domain-balanced sampling, per-source and held-out-display evaluation, tiers calibrated to real false-alarm rates) is in
+> `docs/LIVENESS.md`.
 
 **How to read that:** the learned model clearly beats the classical cues on the simulator, and quantising to INT8 loses
 nothing. But the simulator and the evaluation share one author, the photos are ~640 px Flickr renditions (not native

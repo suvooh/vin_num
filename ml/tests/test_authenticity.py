@@ -165,7 +165,7 @@ def test_fusion_policy():
     clean = analyze_provenance(jpeg_bytes(scene()))
     d = decide(clean, analyze_pixels(scene()))
     assert d.status == "no_flags" and d.assurance == "none"           # "no flags" is not "authentic"
-    assert set(d.not_run) == {"recapture", "tamper", "ai_generated", "retroreflection", "planarity"}   # absent checks are reported
+    assert set(d.not_run) == {"recapture", "tamper", "ai_generated", "retroreflection", "planarity"}   # absent checks are reported (the screen detector is reported by assess_bundle)
 
     ex = Image.Exif(); ex[0x0131] = "Midjourney"
     assert decide(analyze_provenance(jpeg_bytes(scene(), exif=ex))).status == "reject"
@@ -177,7 +177,8 @@ def test_fusion_policy():
     assert decide(clean, attestation=att_ok).assurance == "attested"
     assert decide(clean, attestation={**att_ok, "hash_matches": False}).status == "reject"
     assert decide(clean, require_assurance="attested").status == "review"   # policy hook
-    assert decide(clean, model_scores={"recapture": 0.6}).status == "review"
+    assert decide(clean, model_scores={"recapture": 0.6}).status == "no_flags"      # 0.5 only: a hint (v2 weights 0.5/1.0/1.5 at >= 0.5/0.7/0.9)
+    assert decide(clean, model_scores={"recapture": 0.75}).status == "review"
 
 
 def test_undecodable_file_is_rejected():
@@ -199,10 +200,12 @@ def test_one_weak_pa_cue_never_rejects_but_strong_agreement_does():
     assert decide(_clean(), ForensicsReport(flags=["horizontal_banding"])).status == "no_flags"   # weak hint alone
 
     failed_flash = {"retroreflection": RetroResult("not_retroreflective")}
-    assert decide(_clean(), active=failed_flash).status == "review"                      # physics alone: review
+    assert decide(_clean(), active=failed_flash).status == "review"                      # physics alone: review (1.5)
     both = decide(_clean(), moire, active=failed_flash, model_scores={"recapture": 0.95})
-    assert both.status == "reject" and both.pa_score >= 3.0
-    assert decide(_clean(), moire, active=failed_flash).status == "reject"              # 1.0 + 2.0
+    assert both.status == "reject" and both.pa_score >= 3.0                              # 1.0 + 1.5 + 1.5
+    assert decide(_clean(), moire, active=failed_flash).status == "review"              # 1.0 + 1.5 = 2.5: strong, but not yet a reject
+    dev = {"score": 1.5, "reasons": ["a laptop is visible"]}
+    assert decide(_clean(), active=failed_flash, device=dev).status == "reject"          # a prominent device + failed flash
 
 
 def test_retroreflection_pass_is_recorded_as_positive_evidence_only():
@@ -238,10 +241,10 @@ def test_screen_context_score_is_added_to_the_presentation_attack_score():
     assert _decide().evidence["screen_context"] is None
 
 
-def test_specular_hotspot_adds_one_point_and_is_not_a_positive():
+def test_specular_hotspot_adds_half_a_point_and_is_not_a_positive():
     from vinplate.authenticity.active import RetroResult
     d = _decide(active={"retroreflection": RetroResult("specular_hotspot", hotspot=True)})
-    assert d.pa_score == pytest.approx(1.0) and d.status == "review"
+    assert d.pa_score == pytest.approx(0.5) and d.status == "no_flags"          # a glossy real HSRP plate glints too: a hint, not a flag
     assert "retroreflection_passed" not in d.positive
     assert "retroreflection" not in d.not_run                                  # a definite verdict, not "did not run"
 
@@ -249,4 +252,15 @@ def test_specular_hotspot_adds_one_point_and_is_not_a_positive():
 def test_context_stacks_with_the_other_signals_into_a_reject():
     from vinplate.authenticity.active import RetroResult
     d = _decide(context={"score": 2.0, "reasons": []}, active={"retroreflection": RetroResult("specular_hotspot", hotspot=True)})
+    assert d.pa_score == pytest.approx(2.5) and d.status == "review"           # 2.0 context + 0.5 glint
+    d = _decide(context={"score": 2.5, "reasons": []}, active={"retroreflection": RetroResult("specular_hotspot", hotspot=True)})
     assert d.pa_score == pytest.approx(3.0) and d.status == "reject"
+
+
+def test_device_evidence_is_added_to_the_presentation_attack_score():
+    dev = lambda s: {"score": s, "reasons": ["a laptop is visible (80% sure, 40% of the frame)"]}   # noqa: E731
+    assert _decide(device=dev(0.3)).status == "no_flags"
+    assert _decide(device=dev(1.0)).status == "review"
+    d = _decide(device=dev(3.0))
+    assert d.status == "reject" and d.pa_score == pytest.approx(3.0) and d.evidence["device"]["score"] == 3.0
+    assert _decide().evidence["device"] is None

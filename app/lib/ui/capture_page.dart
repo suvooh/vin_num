@@ -94,8 +94,8 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
     try {
       final cams = await (widget.cameraLoader ?? availableCameras)();
       if (cams.isEmpty) throw CameraException('NoCamera', 'No camera was found on this device.');
-      final c = CameraController(cams.firstWhere((d) => d.lensDirection == CameraLensDirection.back, orElse: () => cams.first), ResolutionPreset.high,
-          enableAudio: false, imageFormatGroup: ImageFormatGroup.jpeg);
+      final c = CameraController(cams.firstWhere((d) => d.lensDirection == CameraLensDirection.back, orElse: () => cams.first), ResolutionPreset.veryHigh,
+          enableAudio: false, imageFormatGroup: ImageFormatGroup.jpeg);  // 1080p: the screen / print checks need real pixels, 720p hid the pixel grid
       await c.initialize();
       try {
         await c.lockCaptureOrientation(DeviceOrientation.portraitUp);
@@ -136,30 +136,44 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
     }
   }
 
-  /// Takes the photo for the current step. The front step takes TWO frames from the same spot, one
-  /// after the other with no action from the person: flash off, then the torch on.
+  /// Takes the photo for the current step. The front step takes THREE frames from the same spot, one
+  /// after the other with no action from the person: flash off, the torch on, then flash off again.
   Future<void> _shutter() async {
     final c = cam;
     if (c == null || busy || !c.value.isInitialized) return;
     setState(() => busy = true);
     HapticFeedback.selectionClick();
     try {
-      Uint8List? flash;
+      Uint8List? flash, off2;
       String? flashNote;
       Uint8List bytes;
       if (cur.withFlash) {
-        await _setExposureLock(true); // identical exposure for the pair
+        await _setExposureLock(true); // identical exposure for the whole set
         try {
-          await c.setFlashMode(FlashMode.off);
-        } catch (_) {}
-        bytes = await (await c.takePicture()).readAsBytes();
-        try {
-          await c.setFlashMode(FlashMode.torch);
-          await Future<void>.delayed(const Duration(milliseconds: 350));
-          flash = await (await c.takePicture()).readAsBytes();
-        } catch (_) {
-          flashNote = "This phone didn't let the app turn the torch on, so the flash check can't be done for this capture.";
+          try {
+            await c.setFlashMode(FlashMode.off);
+          } catch (_) {}
+          bytes = await (await c.takePicture()).readAsBytes();
+          try {
+            await c.setFlashMode(FlashMode.torch);
+            await Future<void>.delayed(const Duration(milliseconds: 350));
+            flash = await (await c.takePicture()).readAsBytes();
+          } catch (_) {
+            flashNote = "This phone didn't let the app turn the torch on, so the flash check can't be done for this capture.";
+          }
+          if (flash != null) {
+            // torch off again, same exposure: a second torch-off frame measures the no-flash noise of this phone / scene.
+            // A failure here only means the flash test falls back to its default noise floor - never a "torch" message.
+            try {
+              await c.setFlashMode(FlashMode.off);
+              await Future<void>.delayed(const Duration(milliseconds: 300));
+              off2 = await (await c.takePicture()).readAsBytes();
+            } catch (_) {
+              off2 = null;
+            }
+          }
         } finally {
+          // whatever happened above (even a failed first photo): torch off, exposure unlocked
           try {
             await c.setFlashMode(FlashMode.off);
           } catch (_) {}
@@ -172,7 +186,7 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
         bytes = await (await c.takePicture()).readAsBytes();
       }
       if (!mounted) return;
-      await _preview(bytes, flash: flash, flashNote: flashNote);
+      await _preview(bytes, flash: flash, off2: off2, flashNote: flashNote);
     } on CameraException catch (e) {
       if (mounted) {
         await showMessageDialog(context, title: "The photo wasn't taken", message: e.description ?? e.code, icon: Icons.error_outline);
@@ -183,7 +197,7 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
   }
 
   // ---------------------------------------------------------------------------------- steps
-  Future<void> _preview(Uint8List bytes, {Uint8List? flash, String? flashNote}) async {
+  Future<void> _preview(Uint8List bytes, {Uint8List? flash, Uint8List? off2, String? flashNote}) async {
     final use = await showModalBottomSheet<bool>(
       context: context,
       isScrollControlled: true,
@@ -197,6 +211,11 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
         shots[cur.flashKey] = flash;
       } else {
         shots.remove(cur.flashKey);
+      }
+      if (off2 != null && flash != null) {
+        shots[cur.off2Key] = off2;
+      } else {
+        shots.remove(cur.off2Key);
       }
       await _advance();
     }
@@ -230,6 +249,7 @@ class _CapturePageState extends State<CapturePage> with WidgetsBindingObserver {
       final s = plan.steps[action.retake!];
       shots.remove(s.id);
       shots.remove(s.flashKey);
+      shots.remove(s.off2Key);
       _goTo(action.retake!);
     } else if (action.submit) {
       await _submit();

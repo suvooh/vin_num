@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:path_provider/path_provider.dart';
 
 import 'models.dart';
@@ -28,7 +29,8 @@ class HistoryEntry {
 
 class HistoryStore {
   HistoryStore({Directory? root}) : _rootOverride = root;
-  static const maxEntries = 30;
+  /// 30 saved scans on a phone in use; a DEBUG build keeps 300 so a test campaign can be pulled in one go.
+  static const maxEntries = kDebugMode ? 300 : 30;
   final Directory? _rootOverride;
 
   Future<Directory> _root() async {
@@ -37,7 +39,8 @@ class HistoryStore {
     return d;
   }
 
-  Future<HistoryEntry> add(ScanResult r, List<Uint8List> photos, {String? confirmedPlate, String? confirmedVin, String? confirmedCategory}) async {
+  Future<HistoryEntry> add(ScanResult r, List<Uint8List> photos,
+      {String? confirmedPlate, String? confirmedVin, String? confirmedCategory, String? tag, String? note}) async {
     final root = await _root();
     final id = DateTime.now().toIso8601String().replaceAll(RegExp(r'[:.]'), '-');
     final dir = Directory('${root.path}/$id')..createSync(recursive: true);
@@ -49,6 +52,8 @@ class HistoryStore {
       'confirmedPlate': confirmedPlate,
       'confirmedVin': confirmedVin,
       'confirmedCategory': confirmedCategory,
+      'label': ?tag, // debug-build capture tagging (real | screen | print), read by ml/eval/liveness_real_eval.py
+      if (note != null && note.isNotEmpty) 'note': note,
       'result': r.raw,
     }));
     await _trim(root);

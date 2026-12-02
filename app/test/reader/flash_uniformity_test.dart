@@ -66,6 +66,22 @@ Rgb frameOf(List<List<double>> lin) => gray([for (final r in lin) [for (final v 
       on = [
         for (var y = 0; y < H; y++) [for (var x = 0; x < W; x++) off[y][x] + 0.015 * lit(x, y)]
       ];
+    case 'screen_in_room': // the screen is the middle band of the frame; the room around it IS lit by the torch
+      on = [
+        for (var y = 0; y < H; y++)
+          [
+            for (var x = 0; x < W; x++)
+              (y >= 40 && y < 200 && x >= 60 && x < 340) ? off[y][x] + 0.015 * lit(x, y) : off[y][x] * (1 + 0.5 * lit(x, y))
+          ]
+      ];
+    case 'print': // diffuse everywhere: plate and surround scale together
+      on = [
+        for (var y = 0; y < H; y++) [for (var x = 0; x < W; x++) off[y][x] * (1 + 0.25 * lit(x, y))]
+      ];
+    case 'real_hsrp_daylight': // the torch is negligible against the sun: everything +2%, the retroreflective plate +12%
+      on = [
+        for (var y = 0; y < H; y++) [for (var x = 0; x < W; x++) inPlate(x, y) ? off[y][x] * 1.12 : off[y][x] * 1.02]
+      ];
     default:
       throw ArgumentError(kind);
   }
@@ -112,11 +128,44 @@ void main() {
       });
     }
 
-    test('a plain screen replay (no glare) is still not_retroreflective', () {
-      final (off, on) = scenes('screen');
+    test('a screen replay whose room the torch lights (no glare) is not_retroreflective', () {
+      final (off, on) = scenes('screen_in_room');
       final r = judgeFlash(off, on, plate, hsrpExpected: true);
       expect(r.verdict, 'not_retroreflective', reason: '${r.reasons}');
       expect(r.hotspot, isFalse);
+      expect(r.power!, greaterThanOrEqualTo(minPower));
+    });
+
+    test('an edge-to-edge screen: the flash lights nothing measurable, so the test stays silent (inconclusive, with the reason)', () {
+      final (off, on) = scenes('screen');
+      final r = judgeFlash(off, on, plate, hsrpExpected: true);
+      expect(r.verdict, 'inconclusive', reason: '${r.reasons}');
+      expect(r.reasons.join(' '), contains('too weak'));
+    });
+
+    test('a REAL HSRP plate in daylight (plate +12%, everything else +2%) is never called a spoof: inconclusive', () {
+      final (off, on) = scenes('real_hsrp_daylight');
+      final r = judgeFlash(off, on, plate, hsrpExpected: true);
+      expect(r.verdict, 'inconclusive', reason: '${r.reasons}');
+      expect(r.power!, lessThan(minPower));
+      expect(r.reasons.join(' '), contains('too weak against the ambient light'));
+    });
+
+    test('the measured noise floor raises the bar: a flash that beats 4 x 0.04 does not beat 4 x 0.08', () {
+      final (off, on) = scenes('print'); // +12..25% on everything: power ~0.2
+      expect(judgeFlash(off, on, plate, hsrpExpected: true).verdict, 'not_retroreflective');
+      expect(judgeFlash(off, on, plate, hsrpExpected: true, noise: 0.08).verdict, 'inconclusive');
+    });
+
+    test('gainNoise: two flash-OFF frames of one scene give ~0 drift and small sigma; an exposure change shows up as drift, not sigma', () {
+      final (off, _) = scenes('real_hsrp');
+      final r = gainNoise(off, off, plate)!;
+      expect(r.$1, lessThan(0.01));
+      expect(r.$2.abs(), lessThan(0.01));
+      final dim = Rgb(off.w, off.h, Uint8List.fromList([for (final v in off.data) (v * 0.85).round()]));
+      final d = gainNoise(off, dim, plate)!;
+      expect(d.$2, lessThan(-0.1)); // log(0.85^2.2) ~ -0.36 in linear light: a clear, global drift
+      expect(d.$1, lessThan(0.05)); // ...which is not noise
     });
 
     test('the hot-spot rule needs hsrp_expected and a flashed frame', () {

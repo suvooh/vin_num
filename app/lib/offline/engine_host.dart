@@ -10,10 +10,11 @@ import '../data/scanner.dart';
 /// Model files, as plain bytes, so they can cross an isolate boundary (rootBundle only exists in
 /// the main isolate; the engine runs in a worker).
 class EngineAssets {
-  EngineAssets({required this.det, required this.rec, required this.charset, this.pad});
+  EngineAssets({required this.det, required this.rec, required this.charset, this.pad, this.devices});
   final Uint8List det, rec;
   final String charset;
   final Uint8List? pad; // screen / print detector; absent = that check is reported as not run
+  final Uint8List? devices; // laptop / monitor / TV / phone detector (YOLOX-tiny); absent = that check is reported as not run
 
   static Future<EngineAssets> fromBundle() async {
     Uint8List b(ByteData d) => d.buffer.asUint8List(d.offsetInBytes, d.lengthInBytes);
@@ -21,11 +22,16 @@ class EngineAssets {
     try {
       pad = b(await rootBundle.load('assets/models/pad_int8.onnx'));
     } catch (_) {}
+    Uint8List? devices;
+    try {
+      devices = b(await rootBundle.load('assets/models/devices_yolox.onnx'));
+    } catch (_) {}
     return EngineAssets(
       det: b(await rootBundle.load('assets/models/ocr_det.onnx')),
       rec: b(await rootBundle.load('assets/models/ocr_rec.onnx')),
       charset: await rootBundle.loadString('assets/models/ocr_charset.txt'),
       pad: pad,
+      devices: devices,
     );
   }
 }
@@ -128,11 +134,13 @@ class IsolateRunner implements EngineRunner {
       'det': TransferableTypedData.fromList([a.det]),
       'rec': TransferableTypedData.fromList([a.rec]),
       'pad': a.pad == null ? null : TransferableTypedData.fromList([a.pad!]),
+      'devices': a.devices == null ? null : TransferableTypedData.fromList([a.devices!]),
       'charset': a.charset,
     });
     return _status = EngineStatus(
       ready: r['ready'] == true,
       recaptureModel: r['recapture_model'] == true,
+      deviceModel: r['device_model'] == true,
       detail: r['detail'] as String?,
       error: r['error'] as String?,
       loadMs: sw.elapsedMilliseconds,
@@ -197,9 +205,13 @@ void _workerMain(List<Object> args) {
           Uint8List bytes(Object t) => (t as TransferableTypedData).materialize().asUint8List();
           engine?.dispose();
           engine = factory(EngineAssets(
-              det: bytes(msg['det']!), rec: bytes(msg['rec']!), charset: msg['charset'] as String, pad: msg['pad'] == null ? null : bytes(msg['pad']!)));
+              det: bytes(msg['det']!),
+              rec: bytes(msg['rec']!),
+              charset: msg['charset'] as String,
+              pad: msg['pad'] == null ? null : bytes(msg['pad']!),
+              devices: msg['devices'] == null ? null : bytes(msg['devices']!)));
           final s = engine!.status;
-          out.send({'id': id, 'result': {'ready': s.ready, 'recapture_model': s.recaptureModel, 'detail': s.detail, 'error': s.error}});
+          out.send({'id': id, 'result': {'ready': s.ready, 'recapture_model': s.recaptureModel, 'device_model': s.deviceModel, 'detail': s.detail, 'error': s.error}});
         case 'scan':
           final photos = [
             for (final p in (msg['photos'] as List).cast<Map>())

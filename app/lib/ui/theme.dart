@@ -34,6 +34,10 @@ class Tone {
   final Color bg, fg;
 }
 
+/// Legacy `liveness` chip only ("Liveness not established"). The four-way verdict chips (live / likely_live / suspect / spoof /
+/// unverified) are ALWAYS shown: the person must be told whether the capture can be trusted.
+const bool kShowLivenessNotEstablished = false;
+
 Tone toneFor(BuildContext context, String key) {
   final dark = Theme.of(context).brightness == Brightness.dark;
   Color bg(Color l, Color d) => dark ? d : l;
@@ -44,6 +48,17 @@ Tone toneFor(BuildContext context, String key) {
       return Tone('Needs review', Icons.rule, bg(const Color(0xFFFFF1DB), const Color(0xFF4A3410)), bg(const Color(0xFF9A5B00), const Color(0xFFFFCB7A)));
     case 'reject':
       return Tone('Unreadable', Icons.block, bg(const Color(0xFFFDECEA), const Color(0xFF4A1612)), bg(const Color(0xFFB3261E), const Color(0xFFFFADA6)));
+    // the four-way verdict of the liveness check (Authenticity.verdict)
+    case 'live':
+      return Tone('Real vehicle confirmed', Icons.verified_user, bg(const Color(0xFFE3F5EC), const Color(0xFF123D2A)), bg(const Color(0xFF1E8E5A), const Color(0xFF7FE0B0)));
+    case 'likely_live':
+      return Tone('No sign of a screen or print', Icons.shield_outlined, bg(const Color(0xFFE8EEF8), const Color(0xFF1B2A4A)), bg(const Color(0xFF1C3F94), const Color(0xFFA9C1F5)));
+    case 'unverified':
+      return Tone('Could not fully check', Icons.help_outline, bg(const Color(0xFFFFF1DB), const Color(0xFF4A3410)), bg(const Color(0xFF9A5B00), const Color(0xFFFFCB7A)));
+    case 'suspect':
+      return Tone('Possible screen or print', Icons.warning_amber_rounded, bg(const Color(0xFFFFF1DB), const Color(0xFF4A3410)), bg(const Color(0xFF9A5B00), const Color(0xFFFFCB7A)));
+    case 'spoof':
+      return Tone('Screen or print detected', Icons.gpp_bad, bg(const Color(0xFFFDECEA), const Color(0xFF4A1612)), bg(const Color(0xFFB3261E), const Color(0xFFFFADA6)));
     case 'confirmed':
       return Tone('Liveness confirmed', Icons.verified_user, bg(const Color(0xFFE3F5EC), const Color(0xFF123D2A)), bg(const Color(0xFF1E8E5A), const Color(0xFF7FE0B0)));
     case 'suspected_spoof':

@@ -7,16 +7,18 @@ import '../data/scanner.dart';
 import '../engine/types.dart';
 import '../reader/pp_engine.dart';
 import '../reader/scene_reader.dart';
+import 'device_scorer.dart';
 import 'engine_host.dart';
 import 'padnet.dart';
 import 'scan_pipeline.dart';
 
 class OfflineEngine implements ScanEngine {
-  OfflineEngine._(this._pipeline, this._pp, this._pad, this.status);
+  OfflineEngine._(this._pipeline, this._pp, this._pad, this._device, this.status);
 
   final ScanPipeline _pipeline;
   final PpEngine? _pp; // null when built over a fake recogniser in tests
   final PadScorer? _pad;
+  final DeviceScorer? _device;
 
   @override
   final EngineStatus status;
@@ -34,18 +36,23 @@ class OfflineEngine implements ScanEngine {
     }
     String? padReason;
     final pad = PadNetScorer.tryLoad(assets.pad, error: (r) => padReason = r);
+    String? deviceReason;
+    final device = YoloxDeviceScorer.tryLoad(assets.devices, error: (r) => deviceReason = r);
     try {
       _warmUp(pp); // so the first real scan is not the slow one; a failure here must not disable the engine
     } catch (_) {}
-    final pipeline = ScanPipeline(reader: _SceneAdapter(SceneReader(PpRecEngine(pp))), pad: pad, padUnavailableReason: padReason);
+    final pipeline = ScanPipeline(
+        reader: _SceneAdapter(SceneReader(PpRecEngine(pp))), pad: pad, padUnavailableReason: padReason, device: device, deviceUnavailableReason: deviceReason);
     return OfflineEngine._(
       pipeline,
       pp,
       pad,
+      device,
       EngineStatus(
         ready: true,
         recaptureModel: pad != null,
-        detail: 'PP-OCR v3 + grammar decoder, CPU${pad == null ? '' : ' · screen/print model'}',
+        deviceModel: device != null,
+        detail: 'PP-OCR v3 + grammar decoder, CPU${pad == null ? '' : ' · screen/print model'}${device == null ? '' : ' · screen detector'}',
         loadMs: sw.elapsedMilliseconds,
       ),
     );
@@ -53,9 +60,10 @@ class OfflineEngine implements ScanEngine {
 
   /// Test seam: the whole pipeline over ANY recogniser, so everything above the ONNX layer (scene reader,
   /// decoder, geometry, authenticity) can run under `flutter test`, which has no native ONNX Runtime.
-  static OfflineEngine withRecEngine(RecEngine rec, {PadScorer? pad, String? padUnavailableReason}) {
-    final pipeline = ScanPipeline(reader: _SceneAdapter(SceneReader(rec)), pad: pad, padUnavailableReason: padUnavailableReason);
-    return OfflineEngine._(pipeline, null, pad, EngineStatus(ready: true, recaptureModel: pad != null, detail: 'test recogniser'));
+  static OfflineEngine withRecEngine(RecEngine rec, {PadScorer? pad, String? padUnavailableReason, DeviceScorer? device, String? deviceUnavailableReason}) {
+    final pipeline = ScanPipeline(
+        reader: _SceneAdapter(SceneReader(rec)), pad: pad, padUnavailableReason: padUnavailableReason, device: device, deviceUnavailableReason: deviceUnavailableReason);
+    return OfflineEngine._(pipeline, null, pad, device, EngineStatus(ready: true, recaptureModel: pad != null, deviceModel: device != null, detail: 'test recogniser'));
   }
 
   static void _warmUp(PpEngine pp) {
@@ -73,6 +81,7 @@ class OfflineEngine implements ScanEngine {
   void dispose() {
     _pp?.dispose();
     _pad?.dispose();
+    _device?.dispose();
   }
 }
 

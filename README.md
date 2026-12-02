@@ -70,18 +70,21 @@ Run on every capture; what each one is worth is stated in the output:
 | check | needs | notes |
 |---|---|---|
 | provenance: EXIF, XMP / IPTC "digital source", AI-tool and editor markers, C2PA | the original file | a declared screenshot / AI origin is strong evidence; **absent metadata means nothing** (messengers strip it) |
-| learned screen / print detector (PadNet on native-resolution patches) | `app/assets/models/pad_int8.onnx` | trained on *simulated* attacks only |
+| **screen / device detector** (YOLOX-tiny, Apache-2.0) | `app/assets/models/devices_yolox.onnx` | a laptop / monitor / TV / phone in the photo is a picture of a picture: 89.5 % of prominent devices found, 0 false alarms on 271 car photos (`ml/eval/devices_eval.py`) |
+| learned screen / print detector (PadNet on native-resolution patches) | `app/assets/models/pad_int8.onnx` | v1 was trained on *simulated* attacks only and scored AUC 0.53 on real recaptures (`docs/LIVENESS.md`); v2 is trained on real ones |
 | pixel forensics (moire, banding, noise / ELA consistency) | any photo | weakly calibrated; raises doubt, never clears an image |
-| **flash retroreflection** | a `plate_flash` photo, `hsrp=true`, plate not saturated | HSRP sheeting brightens far more than its surround under flash; a screen emits its own light, a print reflects like its surroundings |
-| **parallax / planarity** | an `angle` photo taken after stepping 20-40 cm sideways | a screen or print is one plane, a car is not |
+| **flash retroreflection** | a `plate_flash` + a second flash-off `plate_off2` photo, `hsrp=true`, plate not saturated | HSRP sheeting brightens far more than its surround under flash; a screen emits its own light, a print reflects like its surroundings. Silent (inconclusive) when the torch lights nothing measurable, e.g. in daylight |
+| **torch reflecting off glass** | the same torch pair; works even when the torch was too strong for the retroreflection ratio | a screen's glass (or a laminated print) ADDS the torch's light to everything: the plate loses contrast (black characters lifted as much as the white background), does not light up like sheeting, often with a big saturated glare lobe. Real surfaces scale the torch with their own brightness. Designed on one real attack pair; see `docs/LIVENESS.md` section 4.4 |
+| **parallax / planarity** | an `angle` photo taken after stepping 20-40 cm sideways | a screen or print is one plane, a car is not: weak evidence only (+0.3 / +0.7) |
 | consistency | several plate photos | the text must agree between photos |
 
-The verdict has two separate fields. `status` (`no_flags` / `review` / `reject`) says whether red flags were raised;
-`liveness` (`confirmed` / `suspected_spoof` / `not_established`) says whether there is *positive* physical evidence of a real
+The answer to "is this a real car?" is `verdict`: `live` / `likely_live` / `suspect` / `spoof` (+ `unverified`), with retake `guidance`
+(see `docs/LIVENESS.md`). Underneath it are two separate fields. `status` (`no_flags` / `review` / `reject`) says whether red flags
+were raised; `liveness` (`confirmed` / `suspected_spoof` / `not_established`) says whether there is *positive* physical evidence of a real
 scene. **`no_flags` is not liveness**: a good replay with no flash photo raises no flag. `confirmed` needs exactly one thing: a
 passed **flash retroreflection** test on an HSRP plate. Parallax is supporting evidence only (a screen held in front of a real
 background also shows depth; a real monitor photo defeated the earlier "parallax + clean score" rule, which was removed), and a
-clean screen/print score is never proof. Photos that move as one flat plane add a small suspicion (+0.5), never a confirmation.
+clean screen/print score is never proof. Photos that move as one flat plane add a small suspicion (+0.3), never a confirmation.
 Pass `require_liveness=true` to turn "not established" into a review.
 
 ### Vehicle type from the plate (private / commercial / electric / ...)
@@ -135,7 +138,7 @@ pip install -r requirements-dev.txt      # installs ../ml as the editable `vinpl
 
 Open http://127.0.0.1:8002, add photos, say what each one is (plate / plate + flash / other angle / VIN) and press
 **Read VIN & plate**. A good capture: the plate square-on and at least a third of the frame wide, then the same pose with the
-torch on, then one or two photos after stepping sideways; for a VIN, a close-up with the phone tilted so glare leaves the characters.
+torch on, then torch off again (`plate_off2`, measures the pipeline's noise), then one or two photos after stepping sideways; for a VIN, a close-up with the phone tilted so glare leaves the characters.
 Allow a few seconds per photo on CPU.
 
 ## API

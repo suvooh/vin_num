@@ -24,7 +24,7 @@ import numpy as np
 from vinplate.authenticity import Authenticator, Frame, assess_bundle
 from vinplate.scene import FieldReading, SceneReader, SceneResult
 
-ROLES = ("auto", "plate", "plate_flash", "angle", "vin")
+ROLES = ("auto", "plate", "plate_flash", "plate_off2", "angle", "vin")
 
 
 @dataclass
@@ -77,7 +77,7 @@ def _plate_box(res: SceneResult) -> tuple[int, int, int, int] | None:
 
 
 def analyse(images: list[ImageIn], reader: SceneReader, authenticator: Authenticator | None, *,
-            hsrp_expected: bool = False, require_liveness: bool = False) -> dict:
+            hsrp_expected: bool = False, require_liveness: bool = False, use_forensics: bool = False) -> dict:
     """Read every photo, fuse readings of the same identifier, then assess authenticity."""
     groups: dict[str, list[int]] = {r: [] for r in ROLES}
     for i, im in enumerate(images):
@@ -117,6 +117,25 @@ def analyse(images: list[ImageIn], reader: SceneReader, authenticator: Authentic
 
     # ---- authenticity ----------------------------------------------------------------------
     primary_idx = groups["plate"][0] if groups["plate"] else None
+    # the pipeline's own no-flash noise, from the SECOND flash-off frame (the flash test must beat 4x of it)
+    flash_noise = None
+    if primary_idx is not None and groups["plate_flash"] and groups["plate_off2"] and primary_idx in plate_boxes:
+        try:
+            from vinplate.authenticity.active import gain_noise
+
+            a, b = images[primary_idx].rgb, images[groups["plate_off2"][0]].rgb
+            if a.shape[:2] != b.shape[:2]:
+                from PIL import Image
+
+                b = np.asarray(Image.fromarray(b).resize((a.shape[1], a.shape[0]), Image.BILINEAR))
+            x0, y0, x1, y1 = plate_boxes[primary_idx]
+            skip = np.zeros(a.shape[:2], bool)
+            skip[max(0, y0):y1, max(0, x0):x1] = True
+            n = gain_noise(a, b, skip)
+            if n is not None:
+                flash_noise = min(0.5, max(n[0], abs(n[1])))
+        except Exception:   # noqa: BLE001 - an unusable second frame only means the default noise floor is used
+            flash_noise = None
     frames: list[Frame] = []
     order: list[int] = []
     for i, im in enumerate(images):
@@ -128,7 +147,8 @@ def analyse(images: list[ImageIn], reader: SceneReader, authenticator: Authentic
             role = "angle"
         else:
             role = "other"
-        frames.append(Frame(im.rgb, role, payload=im.payload, roi=plate_boxes.get(i), name=f"{i}:{im.name}"))
+        frames.append(Frame(im.rgb, role, payload=im.payload, roi=plate_boxes.get(i), name=f"{i}:{im.name}",
+                            detect_devices=im.role not in ("plate_flash", "plate_off2")))
         order.append(i)
     # the primary must come first so it is the reference for flash / parallax
     if primary_idx is not None:
@@ -143,7 +163,8 @@ def analyse(images: list[ImageIn], reader: SceneReader, authenticator: Authentic
     auth = assess_bundle(frames, authenticator=authenticator, hsrp_expected=hsrp_expected,
                          require_liveness=require_liveness,
                          readings=plate_reads if len(plate_reads) > 1 else None,
-                         screen_context=screen_context)
+                         screen_context=screen_context, flash_noise=flash_noise,
+                         forensics=use_forensics)   # the app has no pixel forensics: the twin mirrors it unless asked
 
     return jsonable({
         "fields": {"plate": field_out(plate, plate_img), "vin": field_out(vin, vin_img)},

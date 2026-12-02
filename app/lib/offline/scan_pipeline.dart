@@ -3,16 +3,20 @@
 // recapture scorer, a photo decoder), so it is unit-tested here without native ONNX Runtime; the
 // real models are plugged in by offline_engine.dart.
 //
-// Roles (same as the backend): plate (the first is the primary / reference frame), plate_flash
+// Roles (same as the backend): plate (the first is the primary / reference frame), plate_off2 (a SECOND flash-off frame: it only
+// measures the no-flash noise of the pipeline, it is not read), plate_flash
 // (flash ON, same pose), angle (same plate from another position), vin, auto.
 //
 // Robustness rule: every CHECK (recapture model, flash test, parallax, provenance, the decision
 // itself) is isolated. A failing check is recorded as "not run" with its reason - it never aborts
 // the scan and never becomes a pass. The READING is the product: it is always returned.
-import '../checks.dart' show Finding, scanProvenance;
+import 'dart:math' as math;
+
+import '../checks.dart' show Finding, Rgb, defaultNoise, gainNoise, scanProvenance;
 import '../engine/types.dart';
 import '../reader/liveness.dart';
 import '../reader/planarity.dart';
+import 'device_scorer.dart';
 import 'engine_host.dart' show EnginePhoto;
 import 'padnet.dart';
 import 'photo_decode.dart';
@@ -68,7 +72,7 @@ abstract interface class SceneReaderPort {
 }
 
 // ============================================================================== helpers
-const knownRoles = {'auto', 'plate', 'plate_flash', 'angle', 'vin'};
+const knownRoles = {'auto', 'plate', 'plate_flash', 'plate_off2', 'angle', 'vin'};
 
 int compareRank(Rank a, Rank b) {
   if (a.$1 != b.$1) return a.$1.compareTo(b.$1);
@@ -102,14 +106,21 @@ String _msg(Object e) => e.toString().replaceFirst(RegExp(r'^(Exception|Error|St
 
 // ============================================================================ the pipeline
 class ScanPipeline {
-  ScanPipeline({required this.reader, this.pad, DecodeFn? decode, this.padUnavailableReason}) : decode = decode ?? decodePhoto;
+  ScanPipeline({required this.reader, this.pad, this.device, DecodeFn? decode, this.padUnavailableReason, this.deviceUnavailableReason})
+      : decode = decode ?? decodePhoto;
 
   final SceneReaderPort reader;
   final PadScorer? pad;
+
+  /// The laptop / monitor / TV / phone detector; null = that check is reported as not run (with [deviceUnavailableReason]).
+  final DeviceScorer? device;
   final DecodeFn decode;
 
   /// Why [pad] is null (shown as the reason the recapture check did not run).
   final String? padUnavailableReason;
+
+  /// Why [device] is null (shown as the reason the screen detector did not run).
+  final String? deviceUnavailableReason;
 
   Map<String, dynamic> run(List<EnginePhoto> photos, {required bool hsrp, required bool requireLiveness}) {
     final total = Stopwatch()..start();
@@ -118,9 +129,10 @@ class ScanPipeline {
     // ---- decode (a bad photo is a FormatException: the worker reports it as such) ---------
     final decoded = [for (final p in photos) decode(p.bytes)];
     final rgbs = [for (final d in decoded) d.rgb];
+    final pixels = [for (final d in decoded) d.pixels]; // the camera's own pixels (<= 1920 px) for the screen / print model
     final roles = [for (final p in photos) knownRoles.contains(p.role) ? p.role : 'auto'];
     List<int> ids(String role) => [for (var i = 0; i < roles.length; i++) if (roles[i] == role) i];
-    final gPlate = ids('plate'), gFlash = ids('plate_flash'), gAngle = ids('angle'), gVin = ids('vin'), gAuto = ids('auto');
+    final gPlate = ids('plate'), gFlash = ids('plate_flash'), gOff2 = ids('plate_off2'), gAngle = ids('angle'), gVin = ids('vin'), gAuto = ids('auto');
 
     // ---- readings: plate+angle photos are read for a plate, vin photos for a VIN (legacy chassis
     //      numbers allowed), unknown photos for both ----------------------------------------
@@ -186,8 +198,8 @@ class ScanPipeline {
     String bundleRole(int i) => switch (roles[i]) { 'plate' => i == primaryIdx ? 'primary' : 'other', 'plate_flash' => 'flash_on', 'angle' => 'angle', _ => 'other' };
     String nameOf(int i) => '$i:${photos[i].name}';
 
-    final padWatch = Stopwatch();
-    final padNotes = <String>[];
+    final padWatch = Stopwatch(), devWatch = Stopwatch();
+    final padNotes = <String>[], deviceNotes = <String>[];
     final frames = <LivenessFrame>[];
     for (final i in order) {
       List<Finding>? prov;
@@ -202,7 +214,10 @@ class ScanPipeline {
         padWatch.start();
         try {
           final roi = plateBoxes[i] ?? (roles[i] == 'plate_flash' ? primaryRoi : null);
-          final (s, note) = scorer.score(rgbs[i], roi);
+          // the plate box is in the reader's coordinates; the model looks at the (possibly larger) original pixels
+          final k = pixels[i].width / rgbs[i].width;
+          final scaled = (roi == null || k == 1.0) ? roi : ((roi.$1 * k).round(), (roi.$2 * k).round(), (roi.$3 * k).round(), (roi.$4 * k).round());
+          final (s, note) = scorer.score(pixels[i], scaled);
           score = s;
           if (note != null) padNotes.add('[${nameOf(i)}] $note');
         } catch (e) {
@@ -210,18 +225,51 @@ class ScanPipeline {
         }
         padWatch.stop();
       }
-      frames.add(LivenessFrame(role: bundleRole(i), name: nameOf(i), provenance: prov, recapture: score));
+      // the screen detector looks at the WHOLE frame (a bezel, a laptop base, a hand holding a phone): every photo except the two
+      // torch-pair helper frames, which show the same scene as the front photo
+      Map<String, dynamic>? deviceJson;
+      final dev = device;
+      if (dev != null && roles[i] != 'plate_flash' && roles[i] != 'plate_off2') {
+        devWatch.start();
+        try {
+          deviceJson = dev.score(rgbs[i]).toJson();
+        } catch (e) {
+          // never "no device seen": a failed run is a check that did not run
+          deviceNotes.add('[${nameOf(i)}] the screen detector failed: ${_msg(e)}');
+        }
+        devWatch.stop();
+      }
+      frames.add(LivenessFrame(role: bundleRole(i), name: nameOf(i), provenance: prov, recapture: score, device: deviceJson));
     }
 
-    // flash: the first flash-on frame against the primary
+    // flash: the first flash-on frame against the primary. The pipeline's own no-flash noise comes from the second flash-off frame.
     FlashTest? retro;
     String? retroWhy;
+    var flashNoise = defaultNoise;
+    String flashNoiseSource = 'default';
     if (gFlash.isNotEmpty) {
       if (primaryIdx == null) {
         retroWhy = 'a flash photo needs a normal plate photo to compare against';
       } else {
+        if (gOff2.isNotEmpty && primaryRoi != null) {
+          try {
+            final off2 = matchSize(rgbs[primaryIdx], rgbs[gOff2.first]);
+            if (off2 != null) {
+              final a = Rgb(rgbs[primaryIdx].width, rgbs[primaryIdx].height, rgbs[primaryIdx].rgb), b = Rgb(off2.width, off2.height, off2.rgb);
+              final plate = erodedPlateBox(primaryRoi);
+              final (dx, dy) = alignForGain(a, b, plate);
+              final n = gainNoise(a, b, plate, dx: dx, dy: dy);
+              if (n != null) {
+                flashNoise = math.min(0.5, math.max(n.$1, n.$2.abs())); // hand shake / tone mapping wobble OR a global exposure drift
+                flashNoiseSource = 'measured';
+              }
+            }
+          } catch (_) {
+            // an unusable second flash-off frame only means the default noise floor is used
+          }
+        }
         try {
-          (retro, retroWhy) = runFlashTest(rgbs[primaryIdx], rgbs[gFlash.first], primaryRoi, hsrpExpected: hsrp);
+          (retro, retroWhy) = runFlashTest(rgbs[primaryIdx], rgbs[gFlash.first], primaryRoi, hsrpExpected: hsrp, noise: flashNoise);
         } catch (e) {
           retro = null;
           retroWhy = 'the flash test failed: ${_msg(e)}';
@@ -289,6 +337,19 @@ class ScanPipeline {
         if (!decision.reasons.contains(n)) decision.reasons.add(n);
       }
     }
+    // ...and why the screen detector did not run
+    if (decision.notRun.contains('device')) {
+      final nr = decision.evidence['not_run_reasons'];
+      if (nr is Map<String, String>) {
+        nr['device'] = device == null ? (deviceUnavailableReason ?? 'no screen detector loaded') : (deviceNotes.isNotEmpty ? deviceNotes.join('; ') : 'inconclusive');
+      }
+    }
+    if (device != null) {
+      for (final n in deviceNotes) {
+        if (!decision.reasons.contains(n)) decision.reasons.add(n);
+      }
+    }
+    decision.evidence['flash_noise'] = {'value': double.parse(flashNoise.toStringAsFixed(4)), 'source': flashNoiseSource};
     tAuth.stop();
 
     return {
@@ -309,6 +370,7 @@ class ScanPipeline {
         'recognise': sum('recognise'),
         'decode': sum('decode'),
         'padnet': padWatch.elapsedMicroseconds / 1000.0,
+        'devices': devWatch.elapsedMicroseconds / 1000.0,
         'authenticity': tAuth.elapsedMicroseconds / 1000.0,
         'total': total.elapsedMicroseconds / 1000.0,
       },

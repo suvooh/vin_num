@@ -134,6 +134,30 @@ Uint8List frame({int surround = 70, int plate = 80, int w = 320, int h = 240}) {
   return Uint8List.fromList(img.encodeJpg(im, quality: 95));
 }
 
+/// A 320x240 JPEG of a plate WITH black characters (so the plate's own contrast can be measured), photographed with the torch off
+/// (the defaults) or on. Linear light (gamma 2.2): body 0.12, plate background 0.30, characters 0.02. The torch is modelled as
+///  * [paint]: every diffuse surface is multiplied by this (the torch lights paint, plates and black characters alike);
+///  * [retro]: reflective sheeting returns the torch: ADDED to the white background only, the black characters do not return it;
+///  * [veil]: the glass of a screen ADDS this to everything behind it, and [glare] mirrors the light source in a big blob over the plate.
+Uint8List inkFrame({double paint = 1.0, double retro = 0.0, double veil = 0.0, double glare = 0.0}) {
+  final im = img.Image(width: 320, height: 240);
+  for (var y = 0; y < 240; y++) {
+    for (var x = 0; x < 320; x++) {
+      final onPlate = x >= 100 && x < 220 && y >= 90 && y < 150;
+      final ink = onPlate && y >= 102 && y < 138 && (x - 104) % 14 < 5 && x >= 104;
+      var v = ink ? 0.02 : (onPlate ? 0.30 : 0.12);
+      v *= paint;
+      if (onPlate && !ink) v += retro;
+      v += veil;
+      final dy = (y - 120) / 50.0, dx = (x - 170) / 22.0;
+      v += glare * math.exp(-(dx * dx + dy * dy));
+      final g = (255 * math.pow(v.clamp(0.0, 1.0), 1 / 2.2)).round();
+      im.setPixelRgb(x, y, g, g, g);
+    }
+  }
+  return Uint8List.fromList(img.encodeJpg(im, quality: 95));
+}
+
 class FakePad implements PadScorer {
   FakePad(this.value);
   final double value;
@@ -267,13 +291,48 @@ void main() {
       expect((out['screen_context'] as Map)['score'], greaterThanOrEqualTo(1.0));
     });
 
+    test('a screen photographed with the torch too strong to measure a ratio is still caught: the glass shows (glare + the plate lost contrast)', () {
+      final eng = OfflineEngine.withRecEngine(FakeRec('MH12AB1234'), pad: FakePad(0.05));
+      final out = eng.scan([
+        EnginePhoto('plate', 'plate.jpg', inkFrame()),
+        EnginePhoto('plate_flash', 'flash.jpg', inkFrame(veil: 0.07, glare: 1.4)), // glass ADDS light and mirrors the torch
+      ], hsrp: true, requireLiveness: false);
+      final r = ScanResult.fromJson(out);
+      final a = auth(out);
+      expect(r.auth.verdict, 'spoof', reason: a['reasons'].toString());
+      expect(r.auth.isSpoofSuspected, isTrue);
+      expect(r.auth.glassScore, greaterThanOrEqualTo(2.0));
+      expect((a['evidence'] as Map)['active']['retroreflection']['glass']['veil'], isTrue);
+      expect((a['reasons'] as List).join(' '), contains('the torch reflected off glass in front of the scene'));
+      expect(r.auth.guidance, contains('Photograph the vehicle itself - not a screen, phone, tablet or print.'));
+      expect(r.auth.guidance.join(' '), isNot(contains('stand a little further back')));
+      expect(r.auth.positive, isEmpty);
+    });
+
+    test('...and a REAL reflective plate with black characters under the same strong torch is not touched by it', () {
+      final eng = OfflineEngine.withRecEngine(FakeRec('MH12AB1234'), pad: FakePad(0.05));
+      for (final retro in [0.4, 1.4]) {
+        // sheeting returns the torch on the white background only; paint and characters scale (x1.25); a glossy highlight on the paint
+        final out = eng.scan([
+          EnginePhoto('plate', 'plate.jpg', inkFrame()),
+          EnginePhoto('plate_flash', 'flash.jpg', inkFrame(paint: 1.25, retro: retro)),
+        ], hsrp: true, requireLiveness: false);
+        final r = ScanResult.fromJson(out);
+        expect(r.auth.glassScore, 0.0, reason: 'retro +$retro: ${auth(out)['reasons']}');
+        expect(r.auth.verdict, isNot('spoof'), reason: 'retro +$retro');
+      }
+    });
+
     test('a replayed screen (flash changes everything alike) is flagged', () {
       final eng = OfflineEngine.withRecEngine(FakeRec('MH12AB1234'), pad: FakePad(0.05));
       final out = eng.scan([
         EnginePhoto('plate', 'plate.jpg', frame()),
         EnginePhoto('plate_flash', 'flash.jpg', frame(surround: 77, plate: 88)),
       ], hsrp: true, requireLiveness: false);
-      expect(ScanResult.fromJson(out).auth.liveness, 'suspected_spoof');
+      final a = ScanResult.fromJson(out).auth;
+      expect(a.liveness, isNot('confirmed'));
+      expect(a.verdict, 'suspect'); // flash lit the surroundings, the plate did not glow: a doubt (+1.5), not yet a spoof label
+      expect(a.status, 'review');
     });
 
     test('the screen / print model failing to exist does not stop the reading', () {

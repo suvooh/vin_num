@@ -26,9 +26,10 @@ class ScanException implements Exception {
 
 /// State of the reading engine that lives inside this app (models + runtime). There is no server.
 class EngineStatus {
-  const EngineStatus({required this.ready, this.recaptureModel = false, this.detail, this.error, this.loadMs});
+  const EngineStatus({required this.ready, this.recaptureModel = false, this.deviceModel = false, this.detail, this.error, this.loadMs});
   final bool ready;
   final bool recaptureModel; // the screen / print detector loaded
+  final bool deviceModel; // the laptop / monitor / TV / phone detector loaded
   final String? detail; // e.g. "PP-OCR v3 + grammar decoder, CPU"
   final String? error;
   final int? loadMs;

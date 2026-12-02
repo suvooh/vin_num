@@ -85,32 +85,225 @@ class RetroResult:
     reasons: list[str] = field(default_factory=list)
     gain_spread: float | None = None  # p90/p10 of the per-pixel flash gain over the plate background (1.0 = uniform)
     hotspot: bool = False             # the gain is concentrated in a small bright spot (glare on glass), not plate-wide
+    power: float | None = None        # how strongly the flash lit ordinary diffuse surfaces (gain - 1), see flash_power()
+    glass: dict | None = None         # the torch reflecting off glass in front of the scene (flash_glass().as_dict()), computed whatever the verdict
 
     def as_dict(self) -> dict:
         return self.__dict__.copy()
 
 
+# ---- the torch reflecting off a flat glossy surface IN FRONT of the scene (a screen's glass, a laminated print)
+# Measured on a REAL attack pair (a phone photographing a video of a plate, 2026-11-25): one huge saturated glare lobe, and - on the
+# ends of the plate the lobe did not cover - NO retroreflective response (the plate gained only ~8 % of the brightening it could show)
+# while the plate's own contrast FELL by a third (black characters lifted as much as the white background: ink 0.11 -> 0.23, background
+# 0.47 -> 0.54 in linear light; the no-flash control kept its contrast at 0.98). A glass surface ADDS light; a real surface (diffuse or
+# retroreflective) SCALES with its own brightness, so black characters stay black. The older "plate vs surround gain ratio" test could not
+# judge this pair at all ("no headroom": the torch was so strong that even a real plate would have saturated). These cues need no
+# ratio and no headroom, only the shape of the response, and they are read on the plate itself (one surface, one illumination: nothing
+# a patchy ambient light or a far bright background could fake). Distribution statistics (percentiles of the same plate pixels in each
+# frame), so a pixel or two of hand shake between the frames does not matter.
+GLASS_BLOCK, GLASS_TARGET = 8, 320                                         # analysis blocks; the photo is box-averaged to ~320 px on its long side first
+LOBE_D, LOBE_SAT, LOBE_MIN_AREA, LOBE_OUTSIDE = 0.20, 0.95, 0.02, 0.20      # lobe: flash adds >= 0.2, core clipped, >= 2 % of the photo, >= 20 % beyond the plate
+LOBE_GROW = 1                                                               # blocks the lobe is grown by before 'away from the glare' is measured (2 left too
+                                                                            # little of the plate on the real pair: the score flipped with a pixel of misalignment)
+DEAD_U, ALIVE_U, DEAD_MIN_PIXELS = 0.30, 0.50, 60                           # plate bg reached <= 30 % (dead) / >= 50 % (alive) of the gain it could show
+VEIL_MIN_PIXELS, VEIL_MIN_C, VEIL_RATIO, VEIL_PCT = 150, 0.35, 0.80, (10.0, 80.0)   # plate contrast under the torch <= 80 % of before (ink = p10, background = p80)
+VEIL_STRONG = 0.65                                                          # a loss this big (<= 65 %) is believed even on a plate that lit up like sheeting
+
+
+@dataclass
+class GlassResult:
+    lobe: bool = False                  # a large saturated glare lobe that spills beyond the plate
+    lobe_area: float = 0.0              # share of the photo
+    lobe_outside: float = 0.0           # share of the lobe beyond the (grown) plate box
+    dead: bool | None = None            # the plate, away from the lobe, did not light up (True) / lit up like sheeting (False) / unmeasurable or in between (None)
+    plate_u: float | None = None        # median share of the achievable gain the plate background reached outside the lobe
+    veil: bool = False                  # the plate lost contrast under the torch (black characters lifted as much as the background)
+    contrast_ratio: float | None = None  # plate contrast with the torch / without (1.0 = unchanged; real plates keep or gain contrast)
+    score: float = 0.0                  # attack-score contribution, see flash_glass()
+    reasons: list[str] = field(default_factory=list)
+
+    def as_dict(self) -> dict:
+        r = lambda v, n=3: None if v is None else round(float(v), n)   # noqa: E731
+        return {"lobe": self.lobe, "lobe_area": r(self.lobe_area), "lobe_outside": r(self.lobe_outside), "dead": self.dead, "plate_u": r(self.plate_u),
+                "veil": self.veil, "contrast_ratio": r(self.contrast_ratio), "score": self.score, "reasons": list(self.reasons)}
+
+
+def _bmean(a: np.ndarray, b: int) -> np.ndarray:
+    h, w = a.shape
+    nh, nw = h // b, w // b
+    return a[: nh * b, : nw * b].reshape(nh, b, nw, b).mean((1, 3))
+
+
+def flash_glass(lo: np.ndarray, ln: np.ndarray, pm: np.ndarray, hsrp_expected: bool = True, eps: float = 1e-3) -> GlassResult | None:
+    """Is the torch reflecting off glass in front of the scene?  ``lo`` / ``ln``: aligned linear luminance without / with the torch;
+    ``pm``: plate mask. None when the photo is too small or has no plate region.
+
+    Three cues, all read on the plate pixels the glare lobe does not cover (R):
+      lobe  a large saturated glare blob that spills beyond the plate (a light source mirrored on a flat glossy surface);
+      dead  the plate background reached <= 30 % of the brightening it could show (sheeting would light up: >= 50 %);
+      veil  the plate's contrast (p80 - p10) / (p80 + p10) fell to <= 80 % under the torch (additive light; sheeting and diffuse paint keep it).
+    Score (a provisional attack weight): veil + dead plate 2.0; veil with the plate in between / unmeasured 1.5; veil on a painted plate 1.0
+    (nothing to back it up); each +0.5 with the lobe; a MILD veil (> 65 % of the contrast kept) on a plate that lit up like sheeting 0.5
+    (conflict: blur, tone mapping, lens haze); lobe + dead plate without a veil 0.5; otherwise 0."""
+    B = GLASS_BLOCK
+    f = max(1, (max(lo.shape) + GLASS_TARGET // 2) // GLASS_TARGET)       # the thresholds were tuned at ~320 px: a 1600 px frame is averaged down 5x first
+    if f > 1:
+        lo, ln = _bmean(lo, f), _bmean(ln, f)
+        pm = _bmean(pm.astype(np.float32), f) >= 0.5
+    bo, bn = _bmean(lo, B), _bmean(ln, B)
+    nh, nw = bo.shape
+    if nh < 12 or nw < 12:
+        return None
+    pmb = _bmean(pm.astype(np.float32), B) >= 0.5
+    if not pmb.any():
+        return None
+    ys, xs = np.nonzero(pmb)
+    py0, py1, px0, px1 = int(ys.min()), int(ys.max()), int(xs.min()), int(xs.max())
+    pw, ph = px1 - px0 + 1, py1 - py0 + 1
+    D = bn - bo
+    g = GlassResult()
+
+    # (1) the lobe: the biggest 4-connected region of D >= LOBE_D that holds a clipped block
+    comp = None
+    lab, n = ndi.label(D >= LOBE_D)
+    best = 0.0
+    for k in range(1, n + 1):
+        c = lab == k
+        if (bn[c] >= LOBE_SAT).any():
+            s = float(D[c].sum())
+            if s > best:
+                best, comp = s, c
+    lobe_px = np.zeros(lo.shape, bool)
+    if comp is not None:
+        g.lobe_area = float(comp.mean())
+        gx, gy = max(1, int(0.1 * pw + 0.5)), max(1, int(0.1 * ph + 0.5))
+        box = np.zeros_like(comp)
+        box[max(0, py0 - gy): py1 + gy + 1, max(0, px0 - gx): px1 + gx + 1] = True
+        g.lobe_outside = float((comp & ~box).sum() / comp.sum())
+        g.lobe = g.lobe_area >= LOBE_MIN_AREA and g.lobe_outside >= LOBE_OUTSIDE
+        grown = ndi.binary_dilation(comp, iterations=LOBE_GROW) if LOBE_GROW > 0 else comp       # (scipy: iterations=0 would mean 'until nothing changes')
+        up = np.kron(grown, np.ones((B, B), bool))                                                # the lobe's penumbra is not "away from the glare"
+        lobe_px[: up.shape[0], : up.shape[1]] = up
+    R = pm & ~lobe_px
+
+    # (2) dead: away from the lobe the plate background reached only a small share of the gain a reflective plate would show
+    if hsrp_expected:
+        med = float(np.median(lo[pm]))
+        bgm = R & (lo >= 0.5 * med) & (lo <= 0.9)
+        if int(bgm.sum()) >= DEAD_MIN_PIXELS:
+            gain = (ln[bgm] + eps) / (lo[bgm] + eps)
+            gmax = (1.0 + eps) / (lo[bgm] + eps)
+            u = (gain - 1.0) / np.maximum(gmax - 1.0, 1e-3)
+            g.plate_u = float(np.median(u))
+            g.dead = True if g.plate_u <= DEAD_U else (False if g.plate_u >= ALIVE_U else None)
+
+    # (3) veil: the plate lost contrast under the torch (needs visible characters in R: C_off >= 0.35)
+    if int(R.sum()) >= VEIL_MIN_PIXELS:
+        po, pn = np.percentile(lo[R], VEIL_PCT), np.percentile(ln[R], VEIL_PCT)
+        c_off = float((po[1] - po[0]) / (po[1] + po[0] + 1e-6))
+        c_on = float((pn[1] - pn[0]) / (pn[1] + pn[0] + 1e-6))
+        if c_off >= VEIL_MIN_C:
+            g.contrast_ratio = c_on / c_off
+            g.veil = g.contrast_ratio <= VEIL_RATIO
+
+    # The veil is the physical proof (nothing real loses contrast under a torch); 'dead' backs it up; the lobe only corroborates.
+    if g.veil:
+        if hsrp_expected and g.dead is False and g.contrast_ratio > VEIL_STRONG:
+            g.score = 0.5                 # conflicting: the plate lit up like sheeting yet lost a little contrast (blur? tone mapping? lens haze?) - a hint only
+        else:
+            g.score = (2.0 if g.dead else 1.5) if hsrp_expected else 1.0      # a painted plate has no 'dead' to back the veil up: a smaller weight
+            if g.lobe:
+                g.score += 0.5
+    elif g.lobe and g.dead:
+        g.score = 0.5                     # a glare lobe on a plate that did not respond, nothing more: a hint, it adds to other cues
+    if g.score > 0:
+        if g.lobe:
+            g.reasons.append(f"the torch left a saturated glare lobe covering {g.lobe_area:.0%} of the photo, {g.lobe_outside:.0%} of it beyond the plate: "
+                             "the reflection of a light source on a flat glossy surface")
+        if g.dead:
+            g.reasons.append(f"away from the glare the plate reached only {max(g.plate_u, 0.0):.0%} of the brightening reflective sheeting shows")
+        if g.veil:
+            g.reasons.append(f"the torch lowered the plate's own contrast to {g.contrast_ratio:.0%} of what it was (the black characters were lifted as much as the "
+                             "background: glass adds light, a real plate does not)")
+    return g
+
+
+# ---- is the flash strong enough to say anything?  (the false-spoof fix, see docs/LIVENESS.md)
+# A retroreflective plate returns the torch ~100-1000x better than a diffuse surface, so wherever the flash lights ordinary
+# surfaces by even a few percent a REAL plate glows several-fold. But in shade / daylight the flash adds ~0-10% to everything
+# and a real plate shows only ~1.1x: "ratio <= 1.4" there is NOT evidence of a screen. The test may only call a plate
+# "not retroreflective" when the flash demonstrably lit something diffuse (power >= need), measured against the noise floor.
+MIN_POWER, MIN_PLATE_LIFT, NOISE_K, DEFAULT_NOISE = 0.10, 0.20, 4.0, 0.04
+
+
+def flash_power(lo: np.ndarray, ln: np.ndarray, skip: np.ndarray | None = None, step: int = 16) -> float:
+    """75th percentile of (flash gain - 1) over 16px blocks of the frame, outside ``skip``, whose flash-OFF luminance is
+    neither near-black nor clipped. 0.0 when there are too few such blocks."""
+    h, w = lo.shape
+    hh, ww = h // step * step, w // step * step
+    if hh < step * 4 or ww < step * 4:
+        return 0.0
+    bo = lo[:hh, :ww].reshape(hh // step, step, ww // step, step).mean((1, 3))
+    bn = ln[:hh, :ww].reshape(hh // step, step, ww // step, step).mean((1, 3))
+    ok = (bo >= 0.03) & (bo <= 0.8)
+    if skip is not None:
+        sk = skip[:hh, :ww].reshape(hh // step, step, ww // step, step).mean((1, 3)) > 0.0
+        ok &= ~sk
+    if int(ok.sum()) < 20:
+        return 0.0
+    g = (bn[ok] + 1e-3) / (bo[ok] + 1e-3)
+    return max(0.0, float(np.percentile(g, 75)) - 1.0)
+
+
+def gain_noise(off: np.ndarray, off2: np.ndarray, skip: np.ndarray | None = None, step: int = 16, align: bool = True) -> tuple[float, float] | None:
+    """The pipeline's own noise, measured on two flash-OFF frames of the same scene: (sigma, drift) of the block gain
+    log(L2 / L1) over ``step``-px blocks that are neither near-black nor clipped. ``sigma`` = 1.4826 x MAD (hand shake,
+    sensor noise, tone-mapping wobble, flicker); ``drift`` = the median (a global exposure change between the frames).
+    The flash test needs the flash to beat max(sigma, |drift|) by NOISE_K. ``None`` with too few usable blocks."""
+    if align:
+        off2 = align_translation(off, off2)
+    l1, l2 = _lum_linear(off), _lum_linear(off2)
+    h, w = l1.shape
+    hh, ww = h // step * step, w // step * step
+    if hh < step * 4 or ww < step * 4:
+        return None
+    b1 = l1[:hh, :ww].reshape(hh // step, step, ww // step, step).mean((1, 3))
+    b2 = l2[:hh, :ww].reshape(hh // step, step, ww // step, step).mean((1, 3))
+    ok = (b1 >= 0.03) & (b1 <= 0.8)
+    if skip is not None:
+        ok &= ~(skip[:hh, :ww].reshape(hh // step, step, ww // step, step).mean((1, 3)) > 0.0)
+    if int(ok.sum()) < 20:
+        return None
+    d = np.log((b2[ok] + 1e-3) / (b1[ok] + 1e-3))
+    med = float(np.median(d))
+    return float(1.4826 * np.median(np.abs(d - med))), med
+
+
 def retroreflection(off: np.ndarray, on: np.ndarray, plate_mask: np.ndarray, *,
                     hsrp_expected: bool = True, min_ratio: float = 2.5, max_ratio: float = 1.4,
-                    ring_px: int | None = None, align: bool = True) -> RetroResult:
+                    ring_px: int | None = None, align: bool = True, noise: float = DEFAULT_NOISE) -> RetroResult:
     """``off`` / ``on``: flash-off and flash-on RGB frames of the same scene (same exposure
     settings). ``plate_mask``: bool HxW of the plate's *white background* region (the detector's
-    rectified quad, eroded so characters/border are mostly excluded is fine - medians are used)."""
-    if not hsrp_expected:
-        return RetroResult("inconclusive", reasons=["plate is not expected to be retroreflective (non-HSRP)"])
+    rectified quad, eroded so characters/border are mostly excluded is fine - medians are used).
+    ``noise``: the measured 1-sigma noise of a no-flash gain (from two flash-OFF frames); the flash must beat it by NOISE_K."""
     if align:
         on = align_translation(off, on)
     lo, ln = _lum_linear(off), _lum_linear(on)
     pm = plate_mask.astype(bool)
+    glass = flash_glass(lo, ln, pm, hsrp_expected)           # whatever the retro verdict (even 'no headroom', or a painted plate)
+    gd = None if glass is None else glass.as_dict()
+    if not hsrp_expected:
+        return RetroResult("inconclusive", reasons=["plate is not expected to be retroreflective (non-HSRP)"], glass=gd)
     r = ring_px or max(6, int(0.5 * np.sqrt(pm.sum())))
     ring = ndi.binary_dilation(pm, iterations=r) & ~ndi.binary_dilation(pm, iterations=max(2, r // 4))
     if pm.sum() < 300 or ring.sum() < 300:
-        return RetroResult("inconclusive", reasons=["plate or surround region too small to measure"])
+        return RetroResult("inconclusive", reasons=["plate or surround region too small to measure"], glass=gd)
     eps = 1e-3
     off_p, on_p = float(np.median(lo[pm])), float(np.median(ln[pm]))
     off_r, on_r = float(np.median(lo[ring])), float(np.median(ln[ring]))
     gp, gr = (on_p + eps) / (off_p + eps), (on_r + eps) / (off_r + eps)
-    res = RetroResult("inconclusive", gain_plate=round(gp, 3), gain_surround=round(gr, 3))
+    res = RetroResult("inconclusive", gain_plate=round(gp, 3), gain_surround=round(gr, 3), glass=gd)
     if max(gp, gr) < 1.03:
         res.reasons.append("flash does not appear to have fired (no frame brightened)")
         return res
@@ -132,6 +325,9 @@ def retroreflection(off: np.ndarray, on: np.ndarray, plate_mask: np.ndarray, *,
     spread, hotspot = gain_uniformity(lo, ln, pm, eps)
     res.gain_spread = None if spread is None else round(spread, 3)
     res.hotspot = hotspot
+    power = max(gr - 1.0, flash_power(lo, ln, ndi.binary_dilation(pm, iterations=r)))   # plate + its surround ring are skipped by the frame statistic
+    res.power = round(power, 3)
+    need_power, need_plate = max(MIN_POWER, NOISE_K * noise), max(MIN_PLATE_LIFT, NOISE_K * noise)
     if hsrp_expected and hotspot:
         # A bright spot on an otherwise unchanged plate is a reflection of the flash on a glossy surface (the glass
         # of a screen, a laminated print), not the plate-wide return of retroreflective sheeting.
@@ -144,10 +340,17 @@ def retroreflection(off: np.ndarray, on: np.ndarray, plate_mask: np.ndarray, *,
         else:
             res.reasons.append(f"the flash gain is not uniform across the plate (p90/p10 = {spread:.1f} > {MAX_GAIN_SPREAD}): "
                                "retroreflective sheeting brightens evenly, so this is not accepted as proof")
+    elif power < need_power and (gp - 1.0) < need_plate:
+        res.reasons.append(f"the flash was too weak against the ambient light to test the plate: it brightened the surroundings by only "
+                           f"{power:.0%} and the plate by {gp - 1.0:.0%} (needs >= {need_power:.0%} / {need_plate:.0%}, 4x the measured noise). "
+                           "Retake in shade or at dusk, or closer.")
     elif res.ratio <= max_ratio:
-        res.verdict = "not_retroreflective"
-        res.reasons.append(f"plate brightened {gp:.2f}x under flash vs {gr:.2f}x for its surround "
-                           "(a screen emits its own light; a print reflects like its surroundings)")
+        if power >= need_power:
+            res.verdict = "not_retroreflective"
+            res.reasons.append(f"plate brightened {gp:.2f}x under flash vs {gr:.2f}x for its surround while the flash lit the surroundings "
+                               f"by {power:.0%} (a screen emits its own light; a print reflects like its surroundings)")
+        else:
+            res.reasons.append("the flash lit the plate slightly but not the surroundings: too weak to judge")
     else:
         res.reasons.append("ratio in the grey zone between retroreflective and not")
     return res

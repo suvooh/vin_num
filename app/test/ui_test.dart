@@ -40,7 +40,7 @@ ScanResult reviewResult() {
 
 /// The HR88B8888 case from a real test: the 5th character is unreadable, the plate format says it must
 /// be a letter, and the recogniser's own evidence ranks the LEGAL letters.
-ScanResult unknownSlotResult({bool screen = false}) {
+ScanResult unknownSlotResult({bool screen = false, bool glass = false}) {
   final j = fixture();
   final p = j['fields']['plate'] as Map<String, dynamic>;
   p['status'] = 'review';
@@ -63,6 +63,20 @@ ScanResult unknownSlotResult({bool screen = false}) {
       'suggested': 'B',
     }
   ];
+  if (glass) {
+    // the torch reflected off a screen's glass: no screen text, no device, but the flash pair shows it
+    final a = j['authenticity'] as Map<String, dynamic>;
+    a['liveness'] = 'suspected_spoof';
+    a['status'] = 'review';
+    a['verdict'] = 'spoof';
+    a['pa_score'] = 2.5;
+    a['guidance'] = ['Photograph the vehicle itself - not a screen, phone, tablet or print.', 'Retake all the photos outdoors or in good light, with the real vehicle in view.'];
+    a['reasons'] = [
+      'possible presentation attack, score 2.5: the torch reflected off glass in front of the scene - a screen or a laminated print (+2.5): '
+          "the torch lowered the plate's own contrast to 61% of what it was"
+    ];
+    a['evidence'] = {'glass_score': 2.5};
+  }
   if (screen) {
     j['screen_context'] = {
       'score': 3.0,
@@ -101,7 +115,7 @@ class FakeScanner implements Scanner {
 class MemHistory extends HistoryStore {
   final items = <HistoryEntry>[];
   @override
-  Future<HistoryEntry> add(ScanResult r, List<Uint8List> photos, {String? confirmedPlate, String? confirmedVin, String? confirmedCategory}) async {
+  Future<HistoryEntry> add(ScanResult r, List<Uint8List> photos, {String? confirmedPlate, String? confirmedVin, String? confirmedCategory, String? tag, String? note}) async {
     final e = HistoryEntry(id: 'e${items.length}', savedAt: DateTime.now(), result: r, confirmedPlate: confirmedPlate, confirmedVin: confirmedVin, confirmedCategory: confirmedCategory);
     items.insert(0, e);
     return e;
@@ -259,7 +273,7 @@ void main() {
       expect(find.text('Read successfully'), findsOneWidget);
       expect(maskedTexts(t), contains('MH 12 AB 1234'));
       expect(find.byKey(const ValueKey('unknown-char')), findsNothing);
-      expect(find.text('Liveness not established'), findsOneWidget); // one photo: not proof of a real car
+      expect(find.text('Liveness not established'), findsNothing); // the old two-chip wording is gone: the card shows ONE verdict
       await t.tap(find.byKey(const ValueKey('done')));
       await t.pumpAndSettle();
       expect(r.history.items, hasLength(1));
@@ -334,6 +348,15 @@ void main() {
       await dispose(t);
     });
 
+    testWidgets('the authenticity card is ALWAYS shown, with one plain verdict (here: too little ran to say)', (t) async {
+      await setPhone(t);
+      final r = rig();
+      await openResult(t, r.services, acceptResult());
+      expect(find.byKey(const ValueKey('auth-card')), findsOneWidget);
+      expect(find.text('Could not fully check'), findsOneWidget);
+      await dispose(t);
+    });
+
     testWidgets('the authenticity card opens a plain explanation, including what was NOT checked', (t) async {
       await setPhone(t);
       final r = rig();
@@ -344,8 +367,8 @@ void main() {
       expect(find.text('Not checked'), findsOneWidget);
       expect(find.text('Flash test (reflective plate)'), findsOneWidget);
       expect(find.text('Side-step test (depth)'), findsOneWidget);
-      await t.scrollUntilVisible(find.textContaining('not on real devices'), 300, scrollable: find.byType(Scrollable).last);
-      expect(find.textContaining('not on real devices'), findsOneWidget);
+      await t.scrollUntilVisible(find.textContaining('not yet been measured'), 300, scrollable: find.byType(Scrollable).last);
+      expect(find.textContaining('not yet been measured'), findsOneWidget);
       await t.scrollUntilVisible(find.text('Got it'), 300, scrollable: find.byType(Scrollable).last);
       await t.tap(find.text('Got it'));
       await t.pumpAndSettle();
@@ -400,12 +423,30 @@ void main() {
       await setPhone(t);
       final r = rig();
       await openResult(t, r.services, unknownSlotResult(screen: true));
-      expect(find.text('Do not trust this capture'), findsOneWidget);
+      expect(find.text('Screen or print detected - do not trust this capture'), findsOneWidget);
       await t.tap(find.byKey(const ValueKey('auth-card')));
       await t.pumpAndSettle();
-      expect(find.text('What the photo shows'), findsOneWidget);
+      expect(find.text('What the photos show'), findsOneWidget);
       expect(find.textContaining('web-page text'), findsOneWidget);
-      expect(find.text('Suspected screen / print'), findsWidgets);
+      expect(find.text('Screen or print detected'), findsWidgets);
+      await dispose(t);
+    });
+
+    testWidgets('a screen photo caught only by the torch pair says the torch reflected off glass, and sends the person to the real vehicle', (t) async {
+      await setPhone(t);
+      final r = rig();
+      await openResult(t, r.services, unknownSlotResult(glass: true));
+      expect(find.text('Screen or print detected - do not trust this capture'), findsOneWidget);
+      expect(find.textContaining('reflected off a flat glossy surface in front of the scene'), findsOneWidget);
+      expect(find.textContaining('stand a little further back'), findsNothing); // the glare IS the evidence: not a retake-from-further-away case
+      await t.ensureVisible(find.byKey(const ValueKey('auth-card')));
+      await t.drag(find.byType(Scrollable).first, const Offset(0, -300)); // the card sits under the bottom bar otherwise
+      await t.pumpAndSettle();
+      await t.tap(find.byKey(const ValueKey('auth-card')));
+      await t.pumpAndSettle();
+      expect(find.text('What the photos show'), findsOneWidget);
+      expect(find.textContaining('behind the glass of a screen'), findsOneWidget);
+      expect(find.textContaining('Photograph the vehicle itself'), findsWidgets);
       await dispose(t);
     });
 
@@ -416,7 +457,7 @@ void main() {
       (j['authenticity'] as Map<String, dynamic>)['liveness'] = 'suspected_spoof';
       (j['authenticity'] as Map<String, dynamic>)['status'] = 'reject';
       await openResult(t, r.services, ScanResult.fromJson(j));
-      expect(find.text('Do not trust this capture'), findsOneWidget);
+      expect(find.text('Screen or print detected - do not trust this capture'), findsOneWidget);
       await dispose(t);
     });
   });
@@ -529,7 +570,7 @@ void main() {
       await setTallPhone(t);
       final r = rig();
       await openResult(t, r.services, screenPlate(withCategory('ev_private', conf: 0.95)));
-      expect(find.text('Do not trust this capture'), findsOneWidget);
+      expect(find.text('Screen or print detected - do not trust this capture'), findsOneWidget);
       expect(find.textContaining('Probably electric vehicle (private)'), findsOneWidget); // even at 95 % confidence
       expect(find.byKey(const ValueKey('plate-board')), findsNothing);
       expect(find.byKey(const ValueKey('type-unsure-note')), findsOneWidget);

@@ -43,6 +43,10 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
     ap.add_argument("--n", type=int, default=260)
+    ap.add_argument("--prefer-original", action="store_true",
+                    help="try the full-size Flickr original first (real-camera resolution, needed for native-pixel "
+                         "recapture work); falls back to the 640px rendition. Slower: Flickr rate-limits.")
+    ap.add_argument("--min-side", type=int, default=320, help="skip images whose shorter side is smaller than this")
     a = ap.parse_args()
     out = Path(a.out)
     (out / "images").mkdir(parents=True, exist_ok=True)
@@ -96,7 +100,7 @@ def main() -> int:
 
     def grab(r):
         # ~640px rendition first (the full-size farm URLs are heavily rate-limited), then original
-        for key in ("Thumbnail300KURL", "OriginalURL"):
+        for key in (("OriginalURL", "Thumbnail300KURL") if a.prefer_original else ("Thumbnail300KURL", "OriginalURL")):
             blob = fetch(r[key]) if r.get(key) else None
             if not blob:
                 continue
@@ -106,7 +110,7 @@ def main() -> int:
             except Exception:
                 fails["undecodable"] += 1
                 continue
-            if min(im.size) < 320:
+            if min(im.size) < a.min_side:
                 fails["too_small"] += 1
                 continue
             (out / "images" / f"{r['ImageID']}.jpg").write_bytes(blob)

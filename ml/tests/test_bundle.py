@@ -56,7 +56,12 @@ def flash_pair(kind, seed=0):
     if kind == "real_hsrp":
         on = off * (1 + 0.25 * lit)
         on[PLATE] = off[PLATE] * 1.25 + 1.4
-    elif kind == "screen":
+    elif kind == "screen":        # a screen in a room: the glass is emissive, the room around it is lit by the torch
+        on = off + 0.015 * lit
+        room = np.ones((H, W), bool)
+        room[60:420, 100:540] = False
+        on[room] = off[room] * (1 + 0.5 * lit[room])
+    elif kind == "screen_tight":  # an edge-to-edge screen: the flash lights nothing measurable -> inconclusive, never a spoof verdict
         on = off + 0.015 * lit
     elif kind == "print":
         on = off * (1 + 0.25 * lit)
@@ -107,10 +112,12 @@ def test_genuine_hsrp_bundle_is_confirmed_live():
 
 
 @pytest.mark.parametrize("kind", ["screen", "print"])
-def test_replay_with_flash_pair_is_a_suspected_spoof(kind):
+def test_replay_with_flash_pair_is_flagged_and_never_confirmed(kind):
+    """A failed flash (the torch lit the room but the plate did not glow) + flat motion: strong physics, but real HSRP plates can
+    fail the flash test (old, dirty, wet), so on its own it is `suspect` (review), not a spoof LABEL."""
     d = assess_bundle(bundle(kind), hsrp_expected=True)
-    assert d.liveness == "suspected_spoof", d.reasons
-    assert d.status in ("review", "reject") and d.pa_score >= 2.0
+    assert d.liveness != "confirmed", d.reasons
+    assert d.status == "review" and d.verdict == "suspect" and d.pa_score >= 1.5, (d.verdict, d.pa_score, d.reasons)
     assert d.evidence["active"]["retroreflection"]["verdict"] == "not_retroreflective"
     assert "retroreflection_passed" not in d.positive
 
@@ -152,14 +159,14 @@ def test_flat_angle_frames_alone_never_confirm():
     off, _ = flash_pair("screen")
     d = assess_bundle([Frame(off, "primary", roi=ROI), Frame(angle_frame(off, layered=False), "angle")])
     assert d.liveness == "not_established"
-    assert d.pa_score == pytest.approx(0.5)                          # the single weak planar cue, counted once
+    assert d.pa_score == pytest.approx(0.3)                          # the single weak planar cue, counted once
 
 
 def test_two_flat_angles_count_the_planar_cue_once():
     off, _ = flash_pair("screen")
     fr = [Frame(off, "primary", roi=ROI), Frame(angle_frame(off, False), "angle", name="a"),
           Frame(angle_frame(off, False), "angle", name="b")]
-    assert assess_bundle(fr).pa_score == pytest.approx(0.5)
+    assert assess_bundle(fr).pa_score == pytest.approx(0.3)
 
 
 def test_single_image_is_not_established_and_no_flags_is_not_liveness():
@@ -185,13 +192,17 @@ def test_require_liveness_policy():
     assert assess_bundle(bundle("screen"), authenticator=auth, hsrp_expected=True, require_liveness=True).status == "reject"
 
 
-def test_recapture_score_is_the_max_over_frames():
+def test_recapture_second_highest_score_counts_one_outlier_photo_cannot_flag():
     scores = iter([0.1, 0.95, 0.1])
     auth = Authenticator(pad_model=lambda patches: next(scores))
     d = assess_bundle(bundle("real_hsrp"), authenticator=auth, hsrp_expected=True)
     assert d.evidence["recapture_by_frame"] == {"front": 0.1, "front_flash": 0.95, "left": 0.1}
-    assert d.pa_score >= 2.0 and d.liveness == "suspected_spoof"     # one recaptured frame is an attack
-    assert any("front_flash" in r and "0.95" in r for r in d.reasons)
+    assert d.evidence["recapture_counted"] == pytest.approx(0.1)
+    assert d.pa_score == 0.0 and d.liveness == "confirmed"           # the learned model is not trusted enough to act on one photo
+    assert any("front_flash" in r and "0.95" in r and "second highest" in r for r in d.reasons)
+    scores = iter([0.1, 0.95, 0.92])                                  # two photos agree: that is a recapture
+    d = assess_bundle(bundle("real_hsrp"), authenticator=Authenticator(pad_model=lambda patches: next(scores)), hsrp_expected=True)
+    assert d.evidence["recapture_counted"] == pytest.approx(0.92) and d.pa_score >= 1.5 and d.status == "review"
 
 
 # ------------------------------------------------------------------------ not_run, never a silent pass
@@ -451,7 +462,7 @@ def test_real_attack_ingredients_are_never_confirmed_even_without_the_screen_tex
     assert d.liveness != "confirmed" and d.evidence["liveness_basis"] == []
     assert "parallax_non_planar" in d.positive and d.evidence["recapture_by_frame"]["front"] == pytest.approx(0.003)
     assert d.evidence["active"]["retroreflection"]["verdict"] == "specular_hotspot"
-    assert d.liveness == "suspected_spoof"                                     # the hot-spot alone already counts against it
+    assert d.pa_score == pytest.approx(0.5) and d.verdict in ("unverified", "likely_live")   # the glint alone is a hint; the DEVICE / text catch this attack
 
 
 def test_screen_photo_with_parallax_and_clean_padnet_is_not_confirmed_and_is_a_suspected_spoof():
@@ -459,7 +470,7 @@ def test_screen_photo_with_parallax_and_clean_padnet_is_not_confirmed_and_is_a_s
     auth = Authenticator(pad_model=lambda patches: 0.003)
     d = assess_bundle(real_attack_frames(), authenticator=auth, hsrp_expected=True, screen_context=ATTACK_CONTEXT)
     assert d.liveness == "suspected_spoof" and d.status == "reject"
-    assert d.pa_score >= 4.0 and d.evidence["liveness_basis"] == []              # 3.0 context + 1.0 hot-spot
+    assert d.pa_score >= 3.5 and d.evidence["liveness_basis"] == []              # 3.0 context + 0.5 hot-spot
     assert d.evidence["screen_context"]["score"] == 3.0
     assert any("screen / interface context" in r for r in d.reasons)
 
@@ -489,11 +500,11 @@ def hotspot_bundle(seed=0):
     return [Frame(off, "primary", roi=ROI, name="front"), Frame(on2, "flash_on", name="front_flash")]
 
 
-def test_specular_hotspot_under_flash_is_a_spoof_signal_not_confirmation():
+def test_specular_hotspot_under_flash_is_a_hint_not_confirmation():
     d = assess_bundle(hotspot_bundle(), hsrp_expected=True)
     assert d.evidence["active"]["retroreflection"]["verdict"] == "specular_hotspot"
     assert d.evidence["active"]["retroreflection"]["hotspot"] is True
-    assert d.liveness == "suspected_spoof" and d.pa_score >= 1.0
+    assert d.liveness == "not_established" and d.pa_score == pytest.approx(0.5)
     assert "retroreflection_passed" not in d.positive
     assert any("specular hot-spot" in r for r in d.reasons)
 
@@ -502,3 +513,22 @@ def test_confirmed_requires_a_uniform_retroreflective_gain_and_nothing_else():
     d = assess_bundle(bundle("real_hsrp"), hsrp_expected=True)
     assert d.liveness == "confirmed" and d.evidence["liveness_basis"] == ["retroreflection_passed"]
     assert d.evidence["active"]["retroreflection"]["gain_spread"] <= 2.5
+
+
+def test_tight_screen_gives_no_flash_verdict_and_is_not_a_spoof_by_itself():
+    """An edge-to-edge screen: the torch lights nothing measurable, so the flash test must stay silent
+    (it used to call this - and every real plate in daylight - a failed retroreflection)."""
+    d = assess_bundle(bundle("screen_tight"), hsrp_expected=True)
+    assert d.liveness == "not_established"
+    assert not any("retroreflect" in r and "did not" in r for r in d.reasons)
+
+
+def test_a_read_conflict_asks_for_a_look_but_is_not_a_doubt_about_the_scene():
+    """A plate that reads differently in two photos (glare, a dropped digit) puts the status at review, but the VERDICT stays about the
+    scene: it must not tell the person "possible screen or print" just because the OCR disagreed with itself."""
+    off, _ = flash_pair("real_hsrp")
+    d = assess_bundle([Frame(off, "primary", roi=ROI), Frame(off, "other", name="second")], readings=["MH12AB1234", "MH12AB9999"])
+    assert d.status == "review" and d.verdict != "suspect" and d.verdict != "spoof"
+    assert any("plate text differs" in r for r in d.reasons)
+    d = assess_bundle([Frame(off, "primary", roi=ROI)], require_liveness=True)
+    assert d.status == "review" and d.verdict != "suspect"            # a policy review is not a doubt about the scene either

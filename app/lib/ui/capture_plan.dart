@@ -10,7 +10,9 @@ enum GuideKind { plate, vin }
 
 /// One photo the person is asked for. [role] is what the reader needs (plate | angle | vin).
 /// A step with [withFlash] also takes a second frame with the torch on, automatically, from the
-/// same spot (key `<id>_flash`, role `plate_flash`) - the person never has to repeat the pose.
+/// same spot (key `<id>_flash`, role `plate_flash`) - the person never has to repeat the pose - and then a SECOND torch-off frame
+/// (key `<id>_off2`, role `plate_off2`). Two torch-off frames of one scene measure how much the pipeline itself wobbles (hand shake,
+/// tone mapping, flicker) with no flash at all, so the flash test can demand that the torch beats that noise.
 class StepSpec {
   const StepSpec({
     required this.id,
@@ -35,6 +37,7 @@ class StepSpec {
   final String skipWarning;
 
   String get flashKey => '${id}_flash';
+  String get off2Key => '${id}_off2';
 }
 
 const _front = StepSpec(
@@ -43,8 +46,8 @@ const _front = StepSpec(
   label: 'Front',
   title: 'Front: photograph the number plate',
   instruction: 'Stand square-on to the plate so it fills the frame and hold still. The app takes the photo and, a moment later, '
-      'a second one with the torch on - the pair is how it checks that a real, reflective plate is in front of the camera.',
-  tips: ['Plate fills ~1/3 of the width', 'No reflection on the characters', 'Hold still until both photos are done'],
+      'a second one with the torch on, then a third with it off again - together they show whether a real, reflective plate is in front of the camera. Keep the whole bumper in view, not just the plate.',
+  tips: ['Plate fills ~1/3 of the width', 'Bumper and ground in view', 'Hold still until all three are done'],
   icon: Icons.directions_car,
   withFlash: true,
 );
@@ -102,6 +105,7 @@ class CapturePlan {
         for (final s in steps) ...[
           if (shots[s.id] != null) CapturedPhoto(role: s.role, bytes: shots[s.id]!, name: '${s.id}.jpg'),
           if (s.withFlash && shots[s.flashKey] != null) CapturedPhoto(role: 'plate_flash', bytes: shots[s.flashKey]!, name: '${s.flashKey}.jpg'),
+          if (s.withFlash && shots[s.off2Key] != null) CapturedPhoto(role: 'plate_off2', bytes: shots[s.off2Key]!, name: '${s.off2Key}.jpg'),
         ]
       ];
 
